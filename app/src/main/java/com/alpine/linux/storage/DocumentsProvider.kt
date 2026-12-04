@@ -73,19 +73,35 @@ class DocumentsProvider : android.provider.DocumentsProvider() {
     override fun onCreate(): Boolean = true
 
     override fun queryRoots(projection: Array<out String>?): Cursor {
-        // Always build from the full default projection: MatrixCursor.add() throws
-        // when a column is not in the projection, and SAF clients may request any
-        // subset. Returning a superset of the requested columns is allowed.
-        val cursor = MatrixCursor(ROOT_PROJECTION)
+        // Honor the caller's projection exactly: clients may read columns by position, and
+        // MatrixCursor.add() throws for a column that is not in the projection, so each value
+        // is added only when it was asked for.
+        val cursor = MatrixCursor(projection ?: ROOT_PROJECTION)
         cursor.newRow().apply {
-            add(DocumentsContract.Root.COLUMN_ROOT_ID, ROOT_ID)
-            add(DocumentsContract.Root.COLUMN_MIME_TYPES, "*/*")
-            add(DocumentsContract.Root.COLUMN_FLAGS, DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD)
-            add(DocumentsContract.Root.COLUMN_ICON, R.mipmap.ic_launcher)
-            add(DocumentsContract.Root.COLUMN_TITLE, "Alpine")
-            add(DocumentsContract.Root.COLUMN_SUMMARY, "Alpine Linux rootfs")
-            add(DocumentsContract.Root.COLUMN_DOCUMENT_ID, ROOT_DOCUMENT_ID)
-            add(DocumentsContract.Root.COLUMN_AVAILABLE_BYTES, appContext.filesDir.usableSpace)
+            if (cursor.wants(DocumentsContract.Root.COLUMN_ROOT_ID)) {
+                add(DocumentsContract.Root.COLUMN_ROOT_ID, ROOT_ID)
+            }
+            if (cursor.wants(DocumentsContract.Root.COLUMN_MIME_TYPES)) {
+                add(DocumentsContract.Root.COLUMN_MIME_TYPES, "*/*")
+            }
+            if (cursor.wants(DocumentsContract.Root.COLUMN_FLAGS)) {
+                add(DocumentsContract.Root.COLUMN_FLAGS, DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD)
+            }
+            if (cursor.wants(DocumentsContract.Root.COLUMN_ICON)) {
+                add(DocumentsContract.Root.COLUMN_ICON, R.mipmap.ic_launcher)
+            }
+            if (cursor.wants(DocumentsContract.Root.COLUMN_TITLE)) {
+                add(DocumentsContract.Root.COLUMN_TITLE, "Alpine")
+            }
+            if (cursor.wants(DocumentsContract.Root.COLUMN_SUMMARY)) {
+                add(DocumentsContract.Root.COLUMN_SUMMARY, "Alpine Linux rootfs")
+            }
+            if (cursor.wants(DocumentsContract.Root.COLUMN_DOCUMENT_ID)) {
+                add(DocumentsContract.Root.COLUMN_DOCUMENT_ID, ROOT_DOCUMENT_ID)
+            }
+            if (cursor.wants(DocumentsContract.Root.COLUMN_AVAILABLE_BYTES)) {
+                add(DocumentsContract.Root.COLUMN_AVAILABLE_BYTES, appContext.filesDir.usableSpace)
+            }
         }
         return cursor
     }
@@ -93,8 +109,7 @@ class DocumentsProvider : android.provider.DocumentsProvider() {
     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
         val file = resolveDocument(documentId)
         if (!FileUtil.existsWithoutFollowingLinks(file)) throw FileNotFoundException(documentId)
-        // Full default projection, as in queryRoots(): clients may request any subset.
-        val cursor = MatrixCursor(DOCUMENT_PROJECTION)
+        val cursor = MatrixCursor(projection ?: DOCUMENT_PROJECTION)
         includeDocument(cursor, documentId, file)
         return cursor
     }
@@ -104,7 +119,7 @@ class DocumentsProvider : android.provider.DocumentsProvider() {
         projection: Array<out String>?,
         sortOrder: String?,
     ): Cursor {
-        val cursor = MatrixCursor(DOCUMENT_PROJECTION)
+        val cursor = MatrixCursor(projection ?: DOCUMENT_PROJECTION)
         // Alpine not installed yet: show an empty root instead of failing.
         if (parentDocumentId == ROOT_DOCUMENT_ID && !FileUtil.existsWithoutFollowingLinks(alpineRoot)) {
             return cursor
@@ -201,17 +216,32 @@ class DocumentsProvider : android.provider.DocumentsProvider() {
         }
 
         cursor.newRow().apply {
-            add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, documentId)
-            add(
-                DocumentsContract.Document.COLUMN_MIME_TYPE,
-                if (isDirectory) DocumentsContract.Document.MIME_TYPE_DIR else mimeTypeFor(file),
-            )
-            add(DocumentsContract.Document.COLUMN_DISPLAY_NAME, if (isRoot) "Alpine" else file.name)
-            add(DocumentsContract.Document.COLUMN_LAST_MODIFIED, if (isLink) 0L else file.lastModified())
-            add(DocumentsContract.Document.COLUMN_FLAGS, flags)
-            add(DocumentsContract.Document.COLUMN_SIZE, if (isDirectory || isLink) null else file.length())
+            if (cursor.wants(DocumentsContract.Document.COLUMN_DOCUMENT_ID)) {
+                add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, documentId)
+            }
+            if (cursor.wants(DocumentsContract.Document.COLUMN_MIME_TYPE)) {
+                add(
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    if (isDirectory) DocumentsContract.Document.MIME_TYPE_DIR else mimeTypeFor(file),
+                )
+            }
+            if (cursor.wants(DocumentsContract.Document.COLUMN_DISPLAY_NAME)) {
+                add(DocumentsContract.Document.COLUMN_DISPLAY_NAME, if (isRoot) "Alpine" else file.name)
+            }
+            if (cursor.wants(DocumentsContract.Document.COLUMN_LAST_MODIFIED)) {
+                add(DocumentsContract.Document.COLUMN_LAST_MODIFIED, if (isLink) 0L else file.lastModified())
+            }
+            if (cursor.wants(DocumentsContract.Document.COLUMN_FLAGS)) {
+                add(DocumentsContract.Document.COLUMN_FLAGS, flags)
+            }
+            if (cursor.wants(DocumentsContract.Document.COLUMN_SIZE)) {
+                add(DocumentsContract.Document.COLUMN_SIZE, if (isDirectory || isLink) null else file.length())
+            }
         }
     }
+
+    /** Whether the cursor was built with [column] in its projection. */
+    private fun MatrixCursor.wants(column: String): Boolean = getColumnIndex(column) >= 0
 
     private fun resolveDocument(documentId: String): File {
         if (documentId == ROOT_DOCUMENT_ID) return alpineRoot
