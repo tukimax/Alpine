@@ -18,8 +18,8 @@ android {
         applicationId = "com.alpine.linux"
         minSdk = 30
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.0.5-beta"
+        versionCode = 9
+        versionName = "1.1.0"
         ndk {
             abiFilters += "arm64-v8a"
         }
