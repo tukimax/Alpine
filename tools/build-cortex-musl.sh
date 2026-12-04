@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Builds the musl/Alpine parts of the Cortex beta engine.
+#
+#   app/src/main/assets/cortex/libcortex-hook-musl-arm64.so   (guest LD_PRELOAD hook)
+#   app/src/main/jniLibs/arm64-v8a/libcortex-exec.so          (Android W^X runner)
+#
+# CI downloads a pinned Bootlin aarch64 musl toolchain. For a local check with
+# an aarch64 musl host, set CORTEX_CC (for example CORTEX_CC=gcc on Alpine).
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+TOOLCHAIN_NAME="aarch64--musl--stable-2026.08-1"
+TOOLCHAIN_URL="https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/${TOOLCHAIN_NAME}.tar.xz"
+TOOLCHAIN_SHA256="b388c480a48e8e9f9b99e3d14e69219c4d61e5a2424a82faecb88a015b781a60"
+CACHE_DIR="${CORTEX_TOOLCHAIN_CACHE:-$root/.cache/cortex-toolchain}"
+
+find_toolchain_gcc() {
+    local dir=$1 c
+    # Bootlin's compiler entries are symlinks to toolchain-wrapper; -type f
+    # would skip them. Test the target with -x instead.
+    for c in "$dir"/bin/*-gcc; do
+        if [[ -x "$c" ]]; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if [[ -n "${CORTEX_CC:-}" ]]; then
+    CC=$CORTEX_CC
+elif [[ -n "${CORTEX_TOOLCHAIN_DIR:-}" ]]; then
+    CC=$(find_toolchain_gcc "$CORTEX_TOOLCHAIN_DIR") || {
+        echo "build-cortex-musl: no *-gcc in $CORTEX_TOOLCHAIN_DIR/bin" >&2
+        exit 1
+    }
+else
+    toolchain_dir="$CACHE_DIR/$TOOLCHAIN_NAME"
+    if [[ -z "$(find_toolchain_gcc "$toolchain_dir" 2>/dev/null || true)" ]]; then
+        mkdir -p "$CACHE_DIR"
+        archive="$CACHE_DIR/$TOOLCHAIN_NAME.tar.xz"
+        if [[ ! -f "$archive" ]]; then
+            echo "Downloading $TOOLCHAIN_NAME..."
+            curl -fL --retry 3 --connect-timeout 30 -o "$archive" "$TOOLCHAIN_URL"
+        fi
+        echo "$TOOLCHAIN_SHA256  $archive" | sha256sum -c -
+        tar -xJf "$archive" -C "$CACHE_DIR"
+    fi
+    CC=$(find_toolchain_gcc "$toolchain_dir") || {
+        echo "build-cortex-musl: no *-gcc in $toolchain_dir/bin" >&2
+        exit 1
+    }
+fi
+
+echo "Using compiler: $CC"
+"$CC" --version | head -n 1
+
+mkdir -p app/src/main/assets/cortex app/src/main/jniLibs/arm64-v8a
+
+# The freestanding blob the hook appends to static Go programs. It is raw
+# AArch64 code, so the same compiler toolchain builds it; the header is
+# generated next to gosys.c and picked up by cortex-hook.c.
+GO_CC="$CC" tools/build-gosys-musl.sh
+
+hook=app/src/main/assets/cortex/libcortex-hook-musl-arm64.so
+runner=app/src/main/jniLibs/arm64-v8a/libcortex-exec.so
+
+# Guest hook: ordinary musl shared object, loaded by Alpine's ld-musl.
+"$CC" -std=gnu11 -shared -fPIC -O2 \
+    -fno-delete-null-pointer-checks -static-libgcc \
+    -Wl,-z,max-page-size=16384 \
+    -o "$hook" \
+    app/src/main/cpp/cortex/cortex-hook.c -ldl
+
+# Runner: freestanding ET_DYN with _start and no interpreter, exactly like the
+# upstream cortex-exec. The app executes it from nativeLibraryDir, which is
+# allowed under Android 10+ W^X.
+"$CC" -std=gnu11 -shared -fPIC -O2 \
+    -ffreestanding -fno-builtin -fno-stack-protector \
+    -fno-unwind-tables -fno-asynchronous-unwind-tables -fvisibility=hidden \
+    -nostdlib -Wl,-e,_start -Wl,-Bsymbolic -Wl,--no-undefined \
+    -Wl,-z,max-page-size=16384 \
+    -o "$runner" \
+    app/src/main/cpp/cortex/cortex-exec.c
+
+# Bootlin's musl libc.so has no SONAME, so the linker records NEEDED=libc.so.
+# Alpine's libc is the loader with SONAME libc.musl-aarch64.so.1; matching it
+# avoids loading a second libc from /usr/lib/libc.so at runtime.
+if command -v readelf >/dev/null 2>&1 && readelf -d "$hook" | grep -q 'Shared library: \[libc\.so\]'; then
+    if ! command -v patchelf >/dev/null 2>&1; then
+        echo "build-cortex-musl: patchelf is required to retarget libc.so" >&2
+        exit 1
+    fi
+    patchelf --replace-needed libc.so libc.musl-aarch64.so.1 "$hook"
+fi
+
+chmod 0644 "$hook"
+chmod 0755 "$runner"
+
+if command -v readelf >/dev/null 2>&1; then
+    readelf -h "$runner" | grep -q 'AArch64'
+    if readelf -d "$runner" | grep -q '(NEEDED)'; then
+        echo "build-cortex-musl: runner has a DT_NEEDED entry" >&2
+        exit 1
+    fi
+    readelf -d "$hook" | grep -q 'libc.musl-aarch64.so.1'
+    if readelf -d "$hook" | grep '(NEEDED)' | grep -vq 'libc.musl-aarch64.so.1'; then
+        echo "build-cortex-musl: hook has unexpected DT_NEEDED entries:" >&2
+        readelf -d "$hook" | grep '(NEEDED)' >&2
+        exit 1
+    fi
+    if readelf -V "$hook" 2>/dev/null | grep -q 'GLIBC_'; then
+        echo "build-cortex-musl: hook still requires glibc symbol versions" >&2
+        exit 1
+    fi
+    if ! readelf -lW "$hook" | grep -q '0x4000'; then
+        echo "build-cortex-musl: hook LOAD segments are not 16 KB aligned" >&2
+        exit 1
+    fi
+fi
+
+ls -lh "$hook" "$runner"
+echo "Cortex musl engine built."

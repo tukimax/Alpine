@@ -1,0 +1,41 @@
+name: Cortex musl (beta)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [beta]
+    paths:
+      - "app/src/main/cpp/cortex/**"
+      - "tools/build-cortex-musl.sh"
+      - ".github/workflows/cortex-musl.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache pinned musl toolchain
+        uses: actions/cache@v4
+        with:
+          path: .cache/cortex-toolchain
+          key: cortex-musl-toolchain-2026.08-1
+
+      - name: Install patchelf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf
+
+      - name: Build the musl hook and the Android runner
+        run: tools/build-cortex-musl.sh
+
+      - name: Upload musl engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: cortex-musl-arm64
+          path: |
+            app/src/main/assets/cortex/libcortex-hook-musl-arm64.so
+            app/src/main/jniLibs/arm64-v8a/libcortex-exec.so

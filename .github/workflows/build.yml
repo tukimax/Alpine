@@ -1,0 +1,47 @@
+name: Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache pinned musl toolchain
+        uses: actions/cache@v4
+        with:
+          path: .cache/cortex-toolchain
+          key: cortex-musl-toolchain-2026.08-1
+
+      - name: Install patchelf
+        run: sudo apt-get update && sudo apt-get install -y patchelf
+
+      - name: Build Cortex musl engine
+        run: tools/build-cortex-musl.sh
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5.6.0
+        with:
+          java-version: "17"
+          distribution: temurin
+          cache: gradle
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Grant execute permission
+        run: chmod +x gradlew
+
+      - name: Fix gradle.properties for CI
+        run: sed -i '/android\.aapt2FromMavenOverride/d' gradle.properties
+
+      - name: Build unsigned release APK
+        run: ./gradlew assembleRelease
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Alpine-beta-unsigned
+          path: app/build/outputs/apk/release/*.apk

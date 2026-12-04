@@ -1,0 +1,1009 @@
+// Part of libcortex-hook.so, included by cortex-hook.c (one translation unit, so the
+// parts share their static functions and are built with the same command as before).
+//
+// Opening, creating and inspecting files: open, fopen, temporary files, directories, the stat family.
+
+#ifndef CORTEX_HOST_TEST
+
+// Android's SELinux denies untrusted_app access to /proc/version (u:object_r:proc_version:s0).
+// Programs like LibreOffice (oosplash) check stat("/proc/version") on startup and fail with
+// "ERROR: /proc not mounted" when kernel denies it. Fall back to synthetic uname-backed metadata
+// and content only if kernel refuses access.
+static int is_proc_version_path(const char *path) {
+    return path && strcmp(path, "/proc/version") == 0;
+}
+
+static size_t format_proc_version_line(char *buf, size_t cap) {
+    struct utsname u;
+    memset(&u, 0, sizeof(u));
+    if (uname(&u) != 0) {
+        int n = snprintf(buf, cap, "Linux version 6.1.0-android (cortex@localhost) (gcc) #1 SMP PREEMPT\n");
+        return (n > 0 && (size_t)n < cap) ? (size_t)n : (cap > 0 ? cap - 1 : 0);
+    }
+    int n = snprintf(buf, cap, "Linux version %s (cortex@localhost) (gcc) %s\n",
+                     u.release[0] ? u.release : "6.1.0-android",
+                     u.version[0] ? u.version : "#1 SMP PREEMPT");
+    if (n <= 0) return 0;
+    return ((size_t)n < cap) ? (size_t)n : cap - 1;
+}
+
+static void fill_synthetic_proc_version_stat(struct stat *st) {
+    if (!st) return;
+    char line[384];
+    size_t len = format_proc_version_line(line, sizeof(line));
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFREG | 0444;
+    st->st_nlink = 1;
+    st->st_uid = 0;
+    st->st_gid = 0;
+    st->st_ino = 0x70726f63UL;
+    st->st_blksize = 4096;
+    st->st_size = (off_t)len;
+}
+
+static void fill_synthetic_proc_version_statx(struct statx *sx) {
+    if (!sx) return;
+    char line[384];
+    size_t len = format_proc_version_line(line, sizeof(line));
+    memset(sx, 0, sizeof(*sx));
+    sx->stx_mask = STATX_BASIC_STATS;
+    sx->stx_blksize = 4096;
+    sx->stx_nlink = 1;
+    sx->stx_uid = 0;
+    sx->stx_gid = 0;
+    sx->stx_mode = S_IFREG | 0444;
+    sx->stx_ino = 0x70726f63ULL;
+    sx->stx_size = (uint64_t)len;
+}
+
+static int is_proc_version_fallback_err(int err) {
+    return err == EACCES || err == EPERM || err == ENOENT;
+}
+
+static int open_synthetic_proc_version(int flags) {
+    if ((flags & O_ACCMODE) != O_RDONLY) {
+        errno = EACCES;
+        return -1;
+    }
+    char line[384];
+    size_t len = format_proc_version_line(line, sizeof(line));
+    int fd = -1;
+#ifdef __NR_memfd_create
+    fd = (int)syscall(__NR_memfd_create, "proc_version", MFD_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t w = write(fd, line, len);
+        if (w == (ssize_t)len && lseek(fd, 0, SEEK_SET) == 0) {
+            if ((flags & O_CLOEXEC) == 0) fcntl(fd, F_SETFD, 0);
+            return fd;
+        }
+        syscall(SYS_close, fd);
+    }
+#endif
+    int pfd[2];
+    if (pipe2(pfd, (flags & O_CLOEXEC) ? O_CLOEXEC : 0) == 0) {
+        ssize_t w = write(pfd[1], line, len);
+        syscall(SYS_close, pfd[1]);
+        if (w == (ssize_t)len) return pfd[0];
+        syscall(SYS_close, pfd[0]);
+    }
+    errno = EACCES;
+    return -1;
+}
+
+#ifndef O_TMPFILE
+#define O_TMPFILE (020000000 | 00200000)
+#endif
+
+static inline int open_needs_mode(int flags) {
+#ifdef O_TMPFILE
+    return ((flags & O_CREAT) != 0) || ((flags & O_TMPFILE) == O_TMPFILE);
+#else
+    return (flags & O_CREAT) != 0;
+#endif
+}
+
+// The app is root for the programs it runs, and root puts names in every directory and takes them out
+// whatever the mode of the directory; the app does not. A directory that is the app's own can have lost
+// its owner's rights: an earlier version left the directories dpkg makes (with mode 0) at mode 0 when the
+// chmod that follows did not take effect, and a package can ship a read-only one (#44). When a call that
+// makes or removes a name is refused in such a directory, the directory is given its owner's rights and the
+// call is made once more. Returns 1 when the directory was repaired (the call can be made again).
+static int give_dir_owner_rights(int dirfd, const char *name) {
+    static int (*orig_fchmodat)(int, const char *, mode_t, int) = NULL;
+    if (!name || !*name) return 0;
+    char parent[PATH_MAX];
+    size_t len = strlen(name);
+    if (len >= sizeof(parent)) return 0;
+    memcpy(parent, name, len + 1);
+    while (len > 1 && parent[len - 1] == '/') parent[--len] = '\0';
+    char *slash = strrchr(parent, '/');
+    if (!slash) {
+        strcpy(parent, ".");
+    } else if (slash == parent) {
+        parent[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+    struct stat st;
+    if (real_fstatat(dirfd, parent, &st, 0) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    if (__atomic_load_n(&g_app_uid, __ATOMIC_RELAXED) == (uid_t)-1) load_app_ids();
+    if (st.st_uid != __atomic_load_n(&g_app_uid, __ATOMIC_RELAXED)) return 0;
+    if ((st.st_mode & 0700) == 0700) return 0;
+    if (!orig_fchmodat) orig_fchmodat = (int (*)(int, const char *, mode_t, int))dlsym(RTLD_NEXT, "fchmodat");
+    return orig_fchmodat && orig_fchmodat(dirfd, parent, (st.st_mode | 0700) & 07777, 0) == 0;
+}
+
+// For the calls that were refused (EACCES): whether the directory of `name` was repaired, so that the call
+// can be made again. errno stays what the call left when it was not.
+static int refused_in_repaired_dir(int dirfd, const char *name) {
+    if (errno != EACCES) return 0;
+    int saved = errno;
+    int fixed = give_dir_owner_rights(dirfd, name);
+    if (!fixed) errno = saved;
+    return fixed;
+}
+
+static int dlopen_preload_deps(const char *name, void *(*orig_dlopen)(const char *, int));
+
+// RTLD_DEEPBIND makes a library, and the libraries it brings along, look for a function in their
+// own dependencies (libc) before the program's, which is before this hook: none of their calls
+// would be seen. PHP loads every extension that way, so an extension's files were looked for in
+// Android's tree and the memfd lock of its opcache was never reached (memfd_locks.c). Without the
+// flag they are bound like any other library.
+static int dlopen_flags_for_hook(int flags) {
+#ifdef RTLD_DEEPBIND
+    flags &= ~RTLD_DEEPBIND;
+#endif
+    return flags;
+}
+
+// Hook dlopen and dlmopen
+void *dlopen(const char *filename, int flags) {
+    static void *(*orig_dlopen)(const char *, int) = NULL;
+    if (!orig_dlopen) orig_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+    if (!filename) return orig_dlopen ? orig_dlopen(NULL, flags) : NULL;
+    if (!orig_dlopen) return NULL;
+
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(filename, buf, sizeof(buf));
+    flags = dlopen_flags_for_hook(flags);
+    void *handle = orig_dlopen(target, flags);
+    if (!handle && !(flags & RTLD_NOLOAD)) {
+        // Its dependencies, or theirs, may be in a RUNPATH, which ld.so looked for outside the rootfs
+        // Asked again in any case: with what was loaded, or for dlerror() to have ld.so's own words
+        // (the look for the dependencies replaced them)
+        int saved = errno;
+        dlopen_preload_deps(target, orig_dlopen);
+        handle = orig_dlopen(target, flags);
+        if (!handle) errno = saved;
+    }
+    return handle;
+}
+
+#if defined(__GLIBC__)
+void *dlmopen(Lmid_t lmid, const char *filename, int flags) {
+    static void *(*orig_dlmopen)(Lmid_t, const char *, int) = NULL;
+    if (!orig_dlmopen) orig_dlmopen = (void *(*)(Lmid_t, const char *, int))dlsym(RTLD_NEXT, "dlmopen");
+    if (!filename) return orig_dlmopen ? orig_dlmopen(lmid, NULL, flags) : NULL;
+
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(filename, buf, sizeof(buf));
+    return orig_dlmopen ? orig_dlmopen(lmid, target, dlopen_flags_for_hook(flags)) : NULL;
+}
+#endif
+
+// Root reads and writes a file whatever its mode; the app only one its mode lets it. A file of the
+// app that its mode closes to it (dpkg and cp keep 0444 and 0400 files as they are) is opened by
+// root's programs by opening its mode for the moment it takes, and putting it back: cp over
+// postgresql-common's 0444 apt configuration failed with "Permission denied".
+static int open_as_root_after_refusal(int dirfd, const char *target, int flags, mode_t mode, int has_mode) {
+    if (!target || ids_now()->e != 0) {
+        errno = EACCES;
+        return -1;
+    }
+    struct stat st;
+    ids_load_app();
+    if (ow_real_fstatat(dirfd, target, &st, 0) != 0 || st.st_uid != g_app_uid || !S_ISREG(st.st_mode)) {
+        errno = EACCES;
+        return -1;
+    }
+    mode_t need = 0;
+    int acc = flags & O_ACCMODE;
+    if (acc != O_WRONLY) need |= S_IRUSR;
+    if (acc != O_RDONLY || (flags & O_TRUNC)) need |= S_IWUSR;
+    if ((st.st_mode & need) == need) {
+        errno = EACCES;
+        return -1;
+    }
+    mode_t old = st.st_mode & 07777;
+    if (syscall(SYS_fchmodat, dirfd, target, old | need, 0) != 0) {
+        errno = EACCES;
+        return -1;
+    }
+    int fd = has_mode ? (int)syscall(SYS_openat, dirfd, target, flags, mode) : (int)syscall(SYS_openat, dirfd, target, flags, 0);
+    int saved_errno = errno;
+    // Put the mode back on the file that was opened (the name may have been replaced since); only
+    // when nothing was opened, through the name
+    if (fd >= 0) syscall(SYS_fchmod, fd, old);
+    else syscall(SYS_fchmodat, dirfd, target, old, 0);
+    errno = saved_errno;
+    return fd;
+}
+
+// Hook open
+int open(const char *pathname, int flags, ...) {
+    static int (*orig_open)(const char *, int, ...) = NULL;
+    if (!orig_open) orig_open = (int (*)(const char *, int, ...))cortex_next((void *)open, "open");
+    init_cortex_hook();
+    char exe_buf[PATH_MAX];
+    if (is_proc_self_exe(pathname)) {
+        if (g_real_exe[0] != '\0') {
+            pathname = g_real_exe;
+        } else if (handle_proc_self_exe(exe_buf, sizeof(exe_buf)) > 0) {
+            pathname = exe_buf;
+        }
+    }
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    if (open_needs_mode(flags)) {
+        va_list args;
+        va_start(args, flags);
+        mode_t mode = va_arg(args, mode_t);
+        va_end(args);
+        int is_home = path_is_home_at(AT_FDCWD, target);
+        int is_new = (flags & O_CREAT) && ids_records_new_files() && ow_name_is_new(AT_FDCWD, target);
+        int fd = orig_open(target, flags, mode);
+        if (fd < 0 && (flags & O_CREAT) && refused_in_repaired_dir(AT_FDCWD, target)) fd = orig_open(target, flags, mode);
+        if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(AT_FDCWD, target, flags, mode, 1);
+        if (fd >= 0) {
+            home_fd_set(fd, is_home);
+            if (is_new) ow_record_new_at(fd, NULL, 0);
+        }
+        return fd;
+    }
+    int is_home = path_is_home_at(AT_FDCWD, target);
+    int fd = orig_open(target, flags);
+    if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(AT_FDCWD, target, flags, 0, 0);
+    if (fd < 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+        fd = open_synthetic_proc_version(flags);
+        is_home = 0;
+    }
+    if (fd >= 0) home_fd_set(fd, is_home);
+    return fd;
+}
+
+// Hook openat
+int openat(int dirfd, const char *pathname, int flags, ...) {
+    static int (*orig_openat)(int, const char *, int, ...) = NULL;
+    if (!orig_openat) orig_openat = (int (*)(int, const char *, int, ...))cortex_next((void *)openat, "openat");
+    init_cortex_hook();
+    char exe_buf[PATH_MAX];
+    if (is_proc_self_exe(pathname)) {
+        if (g_real_exe[0] != '\0') {
+            pathname = g_real_exe;
+        } else if (handle_proc_self_exe(exe_buf, sizeof(exe_buf)) > 0) {
+            pathname = exe_buf;
+        }
+    }
+    char buf[PATH_MAX];
+    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    if (open_needs_mode(flags)) {
+        va_list args;
+        va_start(args, flags);
+        mode_t mode = va_arg(args, mode_t);
+        va_end(args);
+        int is_home = path_is_home_at(dirfd, target);
+        int is_new = (flags & O_CREAT) && ids_records_new_files() && ow_name_is_new(dirfd, target);
+        int fd = orig_openat(dirfd, target, flags, mode);
+        if (fd < 0 && (flags & O_CREAT) && refused_in_repaired_dir(dirfd, target)) fd = orig_openat(dirfd, target, flags, mode);
+        if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(dirfd, target, flags, mode, 1);
+        if (fd >= 0) {
+            home_fd_set(fd, is_home);
+            if (is_new) ow_record_new_at(fd, NULL, 0);
+        }
+        return fd;
+    }
+    int is_home = path_is_home_at(dirfd, target);
+    int fd = orig_openat(dirfd, target, flags);
+    if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(dirfd, target, flags, 0, 0);
+    if (fd < 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+        fd = open_synthetic_proc_version(flags);
+        is_home = 0;
+    }
+    if (fd >= 0) home_fd_set(fd, is_home);
+    return fd;
+}
+
+// Hook creat
+int creat(const char *pathname, mode_t mode) {
+    return open(pathname, O_CREAT | O_WRONLY | O_TRUNC, mode);
+}
+
+// Fortified open variants used by GNU tar and other coreutils compiled with _FORTIFY_SOURCE=2/3
+int __open_2(const char *pathname, int flags) {
+    return open(pathname, flags);
+}
+
+int __openat_2(int dirfd, const char *pathname, int flags) {
+    return openat(dirfd, pathname, flags);
+}
+
+// openat2/open_how local definition: avoids depending on <linux/openat2.h>,
+// which old NDK/cross headers may lack. glibc 2.43+ declares openat2(const struct open_how *).
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 43))
+typedef const struct open_how *cortex_open_how_arg_t;
+#else
+struct cortex_open_how {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
+typedef struct cortex_open_how *cortex_open_how_arg_t;
+#endif
+#ifndef RESOLVE_BENEATH
+#define RESOLVE_BENEATH 0x08
+#endif
+#ifndef __NR_openat2
+#define __NR_openat2 437
+#endif
+#ifndef __NR_fchmodat2
+#define __NR_fchmodat2 452
+#endif
+
+static long call_orig_syscall(long number, unsigned long a1, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5, unsigned long a6) {
+    static long (*orig_syscall)(long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long) = NULL;
+    if (!orig_syscall) {
+        orig_syscall = (long (*)(long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long))dlsym(RTLD_NEXT, "syscall");
+    }
+    return orig_syscall ? orig_syscall(number, a1, a2, a3, a4, a5, a6) : syscall(number, a1, a2, a3, a4, a5, a6);
+}
+
+// Hook openat2 (used by GNU tar 1.35+/gnulib for RESOLVE_BENEATH traversal).
+// Rewrites absolute paths like openat, then delegates; on ENOSYS (kernels
+// without openat2, e.g. Android < 5.6) emulates with plain openat instead of
+// trusting every caller to implement the fallback itself.
+int openat2(int dirfd, const char *pathname, cortex_open_how_arg_t how, size_t usize) {
+    static int (*orig_openat2)(int, const char *, cortex_open_how_arg_t, size_t) = NULL;
+    if (!orig_openat2) orig_openat2 = (int (*)(int, const char *, cortex_open_how_arg_t, size_t))dlsym(RTLD_NEXT, "openat2");
+    if (!pathname) {
+        errno = EFAULT;
+        return -1;
+    }
+    char exe_buf[PATH_MAX];
+    if (is_proc_self_exe(pathname)) {
+        if (g_real_exe[0] != '\0') {
+            pathname = g_real_exe;
+        } else if (handle_proc_self_exe(exe_buf, sizeof(exe_buf)) > 0) {
+            pathname = exe_buf;
+        }
+    }
+    char buf[PATH_MAX];
+    const char *target = (pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    if (orig_openat2) {
+        int ret = orig_openat2(dirfd, target, how, usize);
+        if (ret < 0 && how && (how->flags & O_ACCMODE) == O_RDONLY &&
+            is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+            return open_synthetic_proc_version((int)(how->flags & 0xffffffffu));
+        }
+        if (ret >= 0 || errno != ENOSYS) return ret;
+    }
+#ifdef __NR_openat2
+    long sret = call_orig_syscall(__NR_openat2, (unsigned long)dirfd, (unsigned long)target, (unsigned long)how, (unsigned long)usize, 0, 0);
+    if (sret < 0 && how && (how->flags & O_ACCMODE) == O_RDONLY &&
+        is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+        return open_synthetic_proc_version((int)(how->flags & 0xffffffffu));
+    }
+    if (sret >= 0 || errno != ENOSYS) {
+        return (int)sret;
+    }
+#endif
+    if (!how || usize < 16) {
+        errno = EINVAL;
+        return -1;
+    }
+    int flags = (int)(how->flags & 0xffffffffu);
+    mode_t mode = (mode_t)(how->mode & 07777u);
+
+    // RESOLVE_BENEATH, RESOLVE_NO_SYMLINKS and the other resolve flags restrict every component of
+    // the path, which a plain openat() cannot do (a symlink in the middle would still be followed).
+    // Say so: callers such as gnulib's openat2 (GNU tar) then walk the path safely themselves.
+    if (how->resolve != 0) {
+        errno = ENOSYS;
+        return -1;
+    }
+
+    if (open_needs_mode(flags)) {
+        return openat(dirfd, target, flags, mode);
+    }
+    return openat(dirfd, target, flags);
+}
+
+// Hook fchmodat2 (used by GNU tar for lchmod-style symlink chmod).
+// Delegates when the libc symbol exists, otherwise emulates: symlinks cannot
+// be chmod'ed without kernel support, so skip them (return 0) like gnulib,
+// and route everything else through fchmodat.
+int fchmodat2(int dirfd, const char *pathname, mode_t mode, int flags) {
+    static int (*orig_fchmodat2)(int, const char *, mode_t, int) = NULL;
+    if (!orig_fchmodat2) orig_fchmodat2 = (int (*)(int, const char *, mode_t, int))dlsym(RTLD_NEXT, "fchmodat2");
+    if (!pathname) {
+        errno = EFAULT;
+        return -1;
+    }
+    char buf[PATH_MAX];
+    const char *target = (pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    if (orig_fchmodat2) {
+        int ret = orig_fchmodat2(dirfd, target, mode, flags);
+        if (ret == 0 || errno != ENOSYS) return ret;
+    }
+    if ((flags & AT_SYMLINK_NOFOLLOW) != 0) {
+        struct stat st;
+        if (fstatat(dirfd, target, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) {
+            return 0;
+        }
+    }
+    return fchmodat(dirfd, target, mode, 0);
+}
+
+
+// Hook fopen
+FILE *fopen(const char *pathname, const char *mode) {
+    static FILE *(*orig_fopen)(const char *, const char *) = NULL;
+    if (!orig_fopen) orig_fopen = (FILE *(*)(const char *, const char *))cortex_next((void *)fopen, "fopen");
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int is_new = mode && (mode[0] == 'w' || mode[0] == 'a') && ids_records_new_files() && ow_name_is_new(AT_FDCWD, target);
+    FILE *f = orig_fopen(target, mode);
+    if (!f && errno == EACCES && mode) {
+        // As open() does for root: fopen()'s own open is glibc's, so the descriptor is made here
+        int flags = O_RDONLY;
+        if (mode[0] == 'w') flags = O_WRONLY | O_CREAT | O_TRUNC;
+        else if (mode[0] == 'a') flags = O_WRONLY | O_CREAT | O_APPEND;
+        if (strchr(mode, '+')) flags = (flags & ~O_ACCMODE) | O_RDWR;
+        int fd = open_as_root_after_refusal(AT_FDCWD, target, flags | O_CLOEXEC * (strchr(mode, 'e') != NULL), 0666, 1);
+        if (fd >= 0) {
+            f = fdopen(fd, mode);
+            if (!f) close(fd);
+        } else {
+            errno = EACCES;
+        }
+    }
+    if (!f && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+        if (mode && (mode[0] != 'r' || strchr(mode, '+'))) {
+            errno = EACCES;
+        } else {
+            int pfd = open_synthetic_proc_version(O_RDONLY | ((mode && strchr(mode, 'e')) ? O_CLOEXEC : 0));
+            if (pfd >= 0) {
+                f = fdopen(pfd, mode ? mode : "r");
+                if (!f) close(pfd);
+            }
+        }
+    }
+    if (f) {
+        home_fd_set(fileno(f), path_is_home_at(AT_FDCWD, target));
+        if (is_new) ow_record_new_at(fileno(f), NULL, 0);
+    }
+    return f;
+}
+
+// Hook freopen
+FILE *freopen(const char *pathname, const char *mode, FILE *stream) {
+    static FILE *(*orig_freopen)(const char *, const char *, FILE *) = NULL;
+    if (!orig_freopen) orig_freopen = (FILE *(*)(const char *, const char *, FILE *))cortex_next((void *)freopen, "freopen");
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    return orig_freopen(target, mode, stream);
+}
+
+// Hook write
+ssize_t write(int fd, const void *buf, size_t count) {
+    static ssize_t (*orig_write)(int, const void *, size_t) = NULL;
+    if (!orig_write) orig_write = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
+    return orig_write ? orig_write(fd, buf, count) : -1;
+}
+
+// Hook mkstemp
+int mkstemp(char *template) {
+    static int (*orig_mkstemp)(char *) = NULL;
+    if (!orig_mkstemp) orig_mkstemp = (int (*)(char *))cortex_next((void *)mkstemp, "mkstemp");
+    if (!template) { errno = EINVAL; return -1; }
+
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(template, buf, sizeof(buf));
+    if (target == template) {
+        { int nfd = orig_mkstemp ? orig_mkstemp(template) : -1; if (nfd >= 0) ow_record_new_at(nfd, NULL, 0); return nfd; }
+    }
+
+    char tmp_buf[PATH_MAX];
+    strncpy(tmp_buf, target, sizeof(tmp_buf) - 1);
+    tmp_buf[sizeof(tmp_buf) - 1] = '\0';
+
+    int fd = orig_mkstemp ? orig_mkstemp(tmp_buf) : -1;
+    if (fd >= 0) {
+        ow_record_new_at(fd, NULL, 0);
+        size_t orig_len = strlen(template);
+        size_t tmp_len = strlen(tmp_buf);
+        if (orig_len >= 6 && tmp_len >= 6) {
+            memcpy(template + orig_len - 6, tmp_buf + tmp_len - 6, 6);
+        }
+    }
+    return fd;
+}
+
+// Hook mkostemp
+int mkostemp(char *template, int flags) {
+    static int (*orig_mkostemp)(char *, int) = NULL;
+    if (!orig_mkostemp) orig_mkostemp = (int (*)(char *, int))cortex_next((void *)mkostemp, "mkostemp");
+    if (!template) { errno = EINVAL; return -1; }
+
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(template, buf, sizeof(buf));
+    if (target == template) {
+        { int nfd = orig_mkostemp ? orig_mkostemp(template, flags) : -1; if (nfd >= 0) ow_record_new_at(nfd, NULL, 0); return nfd; }
+    }
+
+    char tmp_buf[PATH_MAX];
+    strncpy(tmp_buf, target, sizeof(tmp_buf) - 1);
+    tmp_buf[sizeof(tmp_buf) - 1] = '\0';
+
+    int fd = orig_mkostemp ? orig_mkostemp(tmp_buf, flags) : -1;
+    if (fd >= 0) {
+        ow_record_new_at(fd, NULL, 0);
+        size_t orig_len = strlen(template);
+        size_t tmp_len = strlen(tmp_buf);
+        if (orig_len >= 6 && tmp_len >= 6) {
+            memcpy(template + orig_len - 6, tmp_buf + tmp_len - 6, 6);
+        }
+    }
+    return fd;
+}
+
+// Hook mkstemps
+int mkstemps(char *template, int suffixlen) {
+    static int (*orig_mkstemps)(char *, int) = NULL;
+    if (!orig_mkstemps) orig_mkstemps = (int (*)(char *, int))cortex_next((void *)mkstemps, "mkstemps");
+    if (!template) { errno = EINVAL; return -1; }
+
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(template, buf, sizeof(buf));
+    if (target == template) {
+        { int nfd = orig_mkstemps ? orig_mkstemps(template, suffixlen) : -1; if (nfd >= 0) ow_record_new_at(nfd, NULL, 0); return nfd; }
+    }
+
+    char tmp_buf[PATH_MAX];
+    strncpy(tmp_buf, target, sizeof(tmp_buf) - 1);
+    tmp_buf[sizeof(tmp_buf) - 1] = '\0';
+
+    int fd = orig_mkstemps ? orig_mkstemps(tmp_buf, suffixlen) : -1;
+    if (fd >= 0) {
+        ow_record_new_at(fd, NULL, 0);
+        size_t orig_len = strlen(template);
+        size_t tmp_len = strlen(tmp_buf);
+        if (orig_len >= (size_t)(suffixlen + 6) && tmp_len >= (size_t)(suffixlen + 6)) {
+            memcpy(template + orig_len - suffixlen - 6, tmp_buf + tmp_len - suffixlen - 6, 6);
+        }
+    }
+    return fd;
+}
+
+// Hook mkostemps
+int mkostemps(char *template, int suffixlen, int flags) {
+    static int (*orig_mkostemps)(char *, int, int) = NULL;
+    if (!orig_mkostemps) orig_mkostemps = (int (*)(char *, int, int))cortex_next((void *)mkostemps, "mkostemps");
+    if (!template) { errno = EINVAL; return -1; }
+
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(template, buf, sizeof(buf));
+    if (target == template) {
+        { int nfd = orig_mkostemps ? orig_mkostemps(template, suffixlen, flags) : -1; if (nfd >= 0) ow_record_new_at(nfd, NULL, 0); return nfd; }
+    }
+
+    char tmp_buf[PATH_MAX];
+    strncpy(tmp_buf, target, sizeof(tmp_buf) - 1);
+    tmp_buf[sizeof(tmp_buf) - 1] = '\0';
+
+    int fd = orig_mkostemps ? orig_mkostemps(tmp_buf, suffixlen, flags) : -1;
+    if (fd >= 0) {
+        ow_record_new_at(fd, NULL, 0);
+        size_t orig_len = strlen(template);
+        size_t tmp_len = strlen(tmp_buf);
+        if (orig_len >= (size_t)(suffixlen + 6) && tmp_len >= (size_t)(suffixlen + 6)) {
+            memcpy(template + orig_len - suffixlen - 6, tmp_buf + tmp_len - suffixlen - 6, 6);
+        }
+    }
+    return fd;
+}
+
+// Hook mkdtemp
+char *mkdtemp(char *template) {
+    static char *(*orig_mkdtemp)(char *) = NULL;
+    if (!orig_mkdtemp) orig_mkdtemp = (char *(*)(char *))dlsym(RTLD_NEXT, "mkdtemp");
+    if (!template) { errno = EINVAL; return NULL; }
+
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(template, buf, sizeof(buf));
+    if (target == template) {
+        return orig_mkdtemp ? orig_mkdtemp(template) : NULL;
+    }
+
+    char tmp_buf[PATH_MAX];
+    strncpy(tmp_buf, target, sizeof(tmp_buf) - 1);
+    tmp_buf[sizeof(tmp_buf) - 1] = '\0';
+
+    char *res = orig_mkdtemp ? orig_mkdtemp(tmp_buf) : NULL;
+    if (res) {
+        size_t orig_len = strlen(template);
+        size_t tmp_len = strlen(tmp_buf);
+        if (orig_len >= 6 && tmp_len >= 6) {
+            memcpy(template + orig_len - 6, tmp_buf + tmp_len - 6, 6);
+        }
+        return template;
+    }
+    return NULL;
+}
+
+// Hook tmpfile
+FILE *tmpfile(void) {
+    init_cortex_hook();
+    char template_buf[PATH_MAX];
+    if (g_cortex_root[0] != '\0') {
+        snprintf(template_buf, sizeof(template_buf), "%s/tmp/tmpfile.XXXXXX", g_cortex_root);
+    } else {
+        snprintf(template_buf, sizeof(template_buf), "/tmp/tmpfile.XXXXXX");
+    }
+    int fd = mkstemp(template_buf);
+    if (fd < 0) return NULL;
+    unlink(template_buf);
+    FILE *f = fdopen(fd, "w+b");
+    if (!f) {
+        int saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
+    }
+    return f;
+}
+
+#ifndef __USE_FILE_OFFSET64
+// Programs built with _LARGEFILE64_SOURCE call this name. With _FILE_OFFSET_BITS=64 (the 32-bit ARM
+// build) the headers already export the definition above as tmpfile64.
+FILE *tmpfile64(void) {
+    return tmpfile();
+}
+#endif
+
+// Hook opendir
+DIR *opendir(const char *name) {
+    static DIR *(*orig_opendir)(const char *) = NULL;
+    if (!orig_opendir) orig_opendir = (DIR *(*)(const char *))dlsym(RTLD_NEXT, "opendir");
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(name, buf, sizeof(buf));
+    return orig_opendir(target);
+}
+
+// Hook stat
+int stat(const char *pathname, struct stat *statbuf) {
+    static int (*orig_stat)(const char *, struct stat *) = NULL;
+    if (!orig_stat) orig_stat = (int (*)(const char *, struct stat *))cortex_next((void *)stat, "stat");
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int ret = orig_stat ? orig_stat(target, statbuf) : -1;
+    if (ret != 0 && errno == ENOENT) {
+        char alt[PATH_MAX];
+        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
+        if (retry) ret = orig_stat(retry, statbuf);
+    }
+    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+        fill_synthetic_proc_version_stat(statbuf);
+        errno = 0;
+        return 0;
+    }
+    if (ret == 0) apply_stat_emulation_for(statbuf, path_is_home_at(AT_FDCWD, target));
+    return ret;
+}
+
+// ---- the size lstat() reports for a link ---------------------------------------------------
+// The size of a link is the length of its target, and the hook reports it as readlink() returns
+// the target: rewritten. Finding that out read the link a second time, on every lstat() of a link
+// that can be rewritten (those of /etc/alternatives, long absolute ones): ls -l, cp -a, tar and
+// find did that for each of them. A link's target cannot change while the link exists (a new
+// target is a new link), so the size is kept, by the link's inode, the time it was made, its own
+// size and the path it was asked for by. No lock: each place has a sequence number that is odd
+// while it is written, and a reader that sees it change takes nothing (a fork can happen at any
+// moment, and a child must never wait for a lock that another thread held).
+#define LINK_SIZE_SLOTS 128
+
+static struct link_size_slot {
+    uint32_t seq;
+    uint64_t dev, ino, path_hash;
+    int64_t ctime_sec;
+    int64_t ctime_nsec;
+    long long raw, size;
+} g_link_sizes[LINK_SIZE_SLOTS];
+
+static uint64_t link_path_hash(int dirfd, const char *path) {
+    uint64_t h = 1469598103934665603ULL ^ (uint64_t)(int64_t)dirfd; // FNV-1a
+    for (const unsigned char *p = (const unsigned char *)path; p && *p; p++) h = (h ^ *p) * 1099511628211ULL;
+    return h;
+}
+
+static struct link_size_slot *link_size_slot_for(const struct stat *st, uint64_t path_hash) {
+    uint64_t mix = (uint64_t)st->st_ino * 0x9E3779B97F4A7C15ULL ^ path_hash;
+    return &g_link_sizes[(mix >> 32) % LINK_SIZE_SLOTS];
+}
+
+#define LS_LOAD(field) __atomic_load_n(&slot->field, __ATOMIC_RELAXED)
+#define LS_STORE(field, value) __atomic_store_n(&slot->field, (value), __ATOMIC_RELAXED)
+
+// The size kept for this link, or -1
+static long long link_size_cached(const struct stat *st, uint64_t path_hash) {
+    struct link_size_slot *slot = link_size_slot_for(st, path_hash);
+    uint32_t before = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
+    if (before == 0 || (before & 1)) return -1;
+    int match = LS_LOAD(dev) == (uint64_t)st->st_dev && LS_LOAD(ino) == (uint64_t)st->st_ino &&
+                LS_LOAD(path_hash) == path_hash && LS_LOAD(ctime_sec) == (int64_t)st->st_ctim.tv_sec &&
+                LS_LOAD(ctime_nsec) == (int64_t)st->st_ctim.tv_nsec && LS_LOAD(raw) == (long long)st->st_size;
+    long long size = LS_LOAD(size);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&slot->seq, __ATOMIC_RELAXED) != before) return -1;
+    return match ? size : -1;
+}
+
+static void link_size_keep(const struct stat *st, uint64_t path_hash, long long size) {
+    struct link_size_slot *slot = link_size_slot_for(st, path_hash);
+    uint32_t seq = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
+    // another thread writes it: this one is not kept
+    if ((seq & 1) || !__atomic_compare_exchange_n(&slot->seq, &seq, seq + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    LS_STORE(dev, (uint64_t)st->st_dev);
+    LS_STORE(ino, (uint64_t)st->st_ino);
+    LS_STORE(path_hash, path_hash);
+    LS_STORE(ctime_sec, (int64_t)st->st_ctim.tv_sec);
+    LS_STORE(ctime_nsec, (int64_t)st->st_ctim.tv_nsec);
+    LS_STORE(raw, (long long)st->st_size);
+    LS_STORE(size, size);
+    __atomic_store_n(&slot->seq, seq + 2, __ATOMIC_RELEASE);
+}
+
+// Whether the link is one of /proc's (fd/N, cwd, exe...): those point elsewhere while they stay the
+// same inode (dup2() gives fd/N another file), so their size is never kept. Also when it was asked
+// for by a path relative to a directory of /proc: by the device, which is /proc's.
+static int link_is_procs(const struct stat *st, const char *target) {
+    if (target && strncmp(target, "/proc/", 6) == 0) return 1;
+    static uint64_t proc_dev; // device of /proc plus one, 0: not known yet
+    uint64_t dev = __atomic_load_n(&proc_dev, __ATOMIC_RELAXED);
+    if (dev == 0) {
+        static int (*orig_lstat)(const char *, struct stat *) = NULL;
+        if (!orig_lstat) orig_lstat = (int (*)(const char *, struct stat *))cortex_next((void *)lstat, "lstat");
+        struct stat p;
+        if (!orig_lstat || orig_lstat("/proc/self", &p) != 0) return 1; // not known: not kept
+        dev = (uint64_t)p.st_dev + 1;
+        __atomic_store_n(&proc_dev, dev, __ATOMIC_RELAXED);
+    }
+    return (uint64_t)st->st_dev + 1 == dev;
+}
+
+// statbuf (of a link at pathname, which dirfd and target reach) with the size of the rewritten target
+static void link_size_as_read(int dirfd, const char *pathname, const char *target, struct stat *statbuf) {
+    int keep = !link_is_procs(statbuf, target);
+    uint64_t hash = link_path_hash(dirfd, pathname);
+    long long kept = keep ? link_size_cached(statbuf, hash) : -1;
+    if (kept >= 0) {
+        statbuf->st_size = (off_t)kept;
+        return;
+    }
+    static ssize_t (*orig_readlinkat)(int, const char *, char *, size_t) = NULL;
+    if (!orig_readlinkat) orig_readlinkat = (ssize_t (*)(int, const char *, char *, size_t))dlsym(RTLD_NEXT, "readlinkat");
+    char link_buf[PATH_MAX];
+    ssize_t llen = orig_readlinkat ? orig_readlinkat(dirfd, target, link_buf, sizeof(link_buf) - 1) : -1;
+    if (llen <= 0) return;
+    ssize_t post_len = postprocess_readlink(pathname, link_buf, llen, sizeof(link_buf));
+    if (post_len > 0) {
+        if (keep) link_size_keep(statbuf, hash, (long long)post_len);
+        statbuf->st_size = post_len;
+    }
+}
+
+// Hook lstat
+int lstat(const char *pathname, struct stat *statbuf) {
+    static int (*orig_lstat)(const char *, struct stat *) = NULL;
+    if (!orig_lstat) orig_lstat = (int (*)(const char *, struct stat *))cortex_next((void *)lstat, "lstat");
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int ret = orig_lstat ? orig_lstat(target, statbuf) : -1;
+    char alt[PATH_MAX];
+    if (ret != 0 && errno == ENOENT) {
+        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
+        if (retry) {
+            ret = orig_lstat(retry, statbuf);
+            if (ret == 0) target = retry;
+        }
+    }
+    if (ret == 0 && statbuf && S_ISLNK(statbuf->st_mode) && g_cortex_root[0] != '\0' && target &&
+        readlink_result_may_change(pathname, (long long)statbuf->st_size)) {
+        link_size_as_read(AT_FDCWD, pathname, target, statbuf);
+    }
+    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+        fill_synthetic_proc_version_stat(statbuf);
+        errno = 0;
+        return 0;
+    }
+    if (ret == 0) apply_stat_emulation_for(statbuf, path_is_home_at(AT_FDCWD, target));
+    return ret;
+}
+
+// Hook fstatat
+int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    static int (*orig_fstatat)(int, const char *, struct stat *, int) = NULL;
+    if (!orig_fstatat) orig_fstatat = (int (*)(int, const char *, struct stat *, int))cortex_next((void *)fstatat, "fstatat");
+    char buf[PATH_MAX];
+    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    int ret = orig_fstatat ? orig_fstatat(dirfd, target, statbuf, flags) : -1;
+    char alt[PATH_MAX];
+    if (ret != 0 && errno == ENOENT && pathname && pathname[0] == '/') {
+        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
+        if (retry) {
+            ret = orig_fstatat(dirfd, retry, statbuf, flags);
+            if (ret == 0) target = retry;
+        }
+    }
+    if (ret == 0 && statbuf && (flags & AT_SYMLINK_NOFOLLOW) && S_ISLNK(statbuf->st_mode) && g_cortex_root[0] != '\0' && target &&
+        readlink_result_may_change(pathname, (long long)statbuf->st_size)) {
+        link_size_as_read(dirfd, pathname, target, statbuf);
+    }
+    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+        fill_synthetic_proc_version_stat(statbuf);
+        errno = 0;
+        return 0;
+    }
+    if (ret == 0) apply_stat_emulation_for(statbuf, path_is_home_at(dirfd, target));
+    return ret;
+}
+
+// Hook fstat
+int fstat(int fd, struct stat *statbuf) {
+    static int (*orig_fstat)(int, struct stat *) = NULL;
+    if (!orig_fstat) orig_fstat = (int (*)(int, struct stat *))cortex_next((void *)fstat, "fstat");
+    int ret = orig_fstat ? orig_fstat(fd, statbuf) : -1;
+    if (ret == 0) apply_stat_emulation_for(statbuf, home_fd_is(fd));
+    return ret;
+}
+
+static int maybe_proc_version_stat(int ret, const char *pathname, void *statbuf) {
+    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+        fill_synthetic_proc_version_stat((struct stat *)statbuf);
+        return 0;
+    }
+    return ret;
+}
+
+// Glibc __xstat compatibility hooks. musl has no versioned stat entry points and no
+// struct stat64 on LP64; Alpine programs call stat()/fstatat() directly.
+#if defined(__GLIBC__)
+int __xstat(int ver, const char *pathname, struct stat *statbuf) {
+    static int (*orig___xstat)(int, const char *, struct stat *) = NULL;
+    if (!orig___xstat) orig___xstat = (int (*)(int, const char *, struct stat *))dlsym(RTLD_NEXT, "__xstat");
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int ret = orig___xstat ? orig___xstat(ver, target, statbuf) : stat(target, statbuf);
+    return maybe_proc_version_stat(ret, pathname, statbuf);
+}
+
+int __xstat64(int ver, const char *pathname, struct stat64 *statbuf) {
+    static int (*orig___xstat64)(int, const char *, struct stat64 *) = NULL;
+    if (!orig___xstat64) orig___xstat64 = (int (*)(int, const char *, struct stat64 *))dlsym(RTLD_NEXT, "__xstat64");
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int ret = orig___xstat64 ? orig___xstat64(ver, target, statbuf) : stat(target, (struct stat *)statbuf);
+    return maybe_proc_version_stat(ret, pathname, statbuf);
+}
+
+int __lxstat(int ver, const char *pathname, struct stat *statbuf) {
+    static int (*orig___lxstat)(int, const char *, struct stat *) = NULL;
+    if (!orig___lxstat) orig___lxstat = (int (*)(int, const char *, struct stat *))dlsym(RTLD_NEXT, "__lxstat");
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int ret = orig___lxstat ? orig___lxstat(ver, target, statbuf) : lstat(target, statbuf);
+    return maybe_proc_version_stat(ret, pathname, statbuf);
+}
+
+int __lxstat64(int ver, const char *pathname, struct stat64 *statbuf) {
+    static int (*orig___lxstat64)(int, const char *, struct stat64 *) = NULL;
+    if (!orig___lxstat64) orig___lxstat64 = (int (*)(int, const char *, struct stat64 *))dlsym(RTLD_NEXT, "__lxstat64");
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    int ret = orig___lxstat64 ? orig___lxstat64(ver, target, statbuf) : lstat(target, (struct stat *)statbuf);
+    return maybe_proc_version_stat(ret, pathname, statbuf);
+}
+
+int __fxstatat(int ver, int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    static int (*orig___fxstatat)(int, int, const char *, struct stat *, int) = NULL;
+    if (!orig___fxstatat) orig___fxstatat = (int (*)(int, int, const char *, struct stat *, int))dlsym(RTLD_NEXT, "__fxstatat");
+    char buf[PATH_MAX];
+    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    int ret = orig___fxstatat ? orig___fxstatat(ver, dirfd, target, statbuf, flags) : fstatat(dirfd, target, statbuf, flags);
+    return maybe_proc_version_stat(ret, pathname, statbuf);
+}
+
+int __fxstatat64(int ver, int dirfd, const char *pathname, struct stat64 *statbuf, int flags) {
+    static int (*orig___fxstatat64)(int, int, const char *, struct stat64 *, int) = NULL;
+    if (!orig___fxstatat64) orig___fxstatat64 = (int (*)(int, int, const char *, struct stat64 *, int))dlsym(RTLD_NEXT, "__fxstatat64");
+    char buf[PATH_MAX];
+    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    int ret = orig___fxstatat64 ? orig___fxstatat64(ver, dirfd, target, statbuf, flags) : fstatat(dirfd, target, (struct stat *)statbuf, flags);
+    return maybe_proc_version_stat(ret, pathname, statbuf);
+}
+#endif // __GLIBC__
+
+// Hook statx
+int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct statx *statxbuf) {
+    // Rust's standard library asks whether statx exists by calling it with a NULL path and buffer
+    // (EFAULT means it does). glibc's header declares both as nonnull, so the compiler would drop
+    // the NULL check below and read the path: every Rust program (rg, rustc, cargo...) crashed.
+    __asm__ volatile("" : "+r"(pathname), "+r"(statxbuf));
+    static int (*orig_statx)(int, const char *, int, unsigned int, struct statx *) = NULL;
+    if (!orig_statx) orig_statx = (int (*)(int, const char *, int, unsigned int, struct statx *))dlsym(RTLD_NEXT, "statx");
+    char buf[PATH_MAX];
+    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    int ret = orig_statx ? orig_statx(dirfd, target, flags, mask, statxbuf) : -1;
+    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+        fill_synthetic_proc_version_statx(statxbuf);
+        errno = 0;
+        return 0;
+    }
+    // The file as the kernel names it, before an emulated link changes its inode number: the key of
+    // a recorded owner
+    uint64_t ow_dev = 0, ow_ino = 0;
+    if (ret == 0 && statxbuf && ow_maybe_any()) {
+        ow_dev = (uint64_t)makedev(statxbuf->stx_dev_major, statxbuf->stx_dev_minor);
+        if (statxbuf->stx_mask & STATX_INO) {
+            ow_ino = statxbuf->stx_ino;
+        } else {
+            int saved_errno = errno;
+            struct stat st;
+            if (ow_real_fstatat(dirfd, target, &st, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT)) == 0) {
+                ow_dev = (uint64_t)st.st_dev;
+                ow_ino = (uint64_t)st.st_ino;
+            }
+            errno = saved_errno;
+        }
+    }
+    if (ret == 0 && statxbuf && hardlinks_maybe_any()) {
+        const unsigned int needed = STATX_INO | STATX_NLINK | STATX_MTIME;
+        struct statx full;
+        const struct statx *sx = statxbuf;
+        if ((statxbuf->stx_mask & needed) != needed) {
+            // The caller asked for less ("stat -c %h" for the link count only): what an emulated
+            // link is recognized by
+            int saved_errno = errno;
+            sx = orig_statx(dirfd, target, flags, needed, &full) == 0 && (full.stx_mask & needed) == needed ? &full : NULL;
+            errno = saved_errno;
+        }
+        if (sx) {
+            struct stat st;
+            memset(&st, 0, sizeof(st));
+            st.st_dev = makedev(sx->stx_dev_major, sx->stx_dev_minor);
+            st.st_ino = sx->stx_ino;
+            st.st_nlink = sx->stx_nlink;
+            st.st_mtim.tv_sec = sx->stx_mtime.tv_sec;
+            st.st_mtim.tv_nsec = sx->stx_mtime.tv_nsec;
+            apply_emulated_hardlink(&st);
+            if (st.st_ino != sx->stx_ino || st.st_nlink != sx->stx_nlink) {
+                statxbuf->stx_ino = st.st_ino;
+                statxbuf->stx_nlink = st.st_nlink;
+                statxbuf->stx_mask |= STATX_INO | STATX_NLINK;
+            }
+        }
+    }
+    if (ret == 0 && statxbuf) {
+        int is_home = path_is_home_at(dirfd, target);
+        uid_t uid = (uid_t)statxbuf->stx_uid;
+        gid_t gid = (gid_t)statxbuf->stx_gid;
+        present_owner_ex((statxbuf->stx_mask & STATX_UID) ? &uid : NULL,
+                         (statxbuf->stx_mask & STATX_GID) ? &gid : NULL,
+                         ow_dev, ow_ino, is_home ? 1000 : 0, is_home ? 1000 : 0);
+        statxbuf->stx_uid = (uint32_t)uid;
+        statxbuf->stx_gid = (uint32_t)gid;
+    }
+    return ret;
+}
+
+#endif /* !CORTEX_HOST_TEST */
