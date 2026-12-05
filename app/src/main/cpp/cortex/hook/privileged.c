@@ -580,6 +580,10 @@ static int close_range_all(unsigned int first, unsigned int last, int flags) {
     return 0;
 }
 
+// exec.c defines this after the wrapper below; syscall(SYS_execveat) from a musl program (musl
+// has no execveat() function) reaches it here.
+int execveat(int dirfd, const char *pathname, char *const argv[], char *const envp[], int flags);
+
 long syscall(long number, ...) {
     va_list ap;
     va_start(ap, number);
@@ -679,6 +683,12 @@ long syscall(long number, ...) {
 #ifdef __NR_close_range
     if (number == __NR_close_range) {
         return (long)close_range((unsigned int)arg1, (unsigned int)arg2, (int)arg3);
+    }
+#endif
+
+#ifdef __NR_execveat
+    if (number == __NR_execveat) {
+        return (long)execveat((int)arg1, (const char *)arg2, (char *const *)arg3, (char *const *)arg4, (int)arg5);
     }
 #endif
 

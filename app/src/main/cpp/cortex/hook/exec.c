@@ -601,7 +601,8 @@ int execveat(int dirfd, const char *pathname, char *const argv[], char *const en
             }
         }
     }
-    return (int)syscall(SYS_execveat, (long)dirfd, (long)pathname, (long)argv, (long)envp, (long)flags, 0L);
+    return (int)call_orig_syscall(SYS_execveat, (unsigned long)dirfd, (unsigned long)pathname,
+                                  (unsigned long)argv, (unsigned long)envp, (unsigned long)flags, 0ul);
 }
 
 // ---- fork() ---------------------------------------------------------------------------------
