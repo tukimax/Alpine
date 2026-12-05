@@ -90,6 +90,193 @@ static int open_synthetic_proc_version(int flags) {
     return -1;
 }
 
+// Android's SELinux policy denies untrusted apps /proc/stat, /proc/loadavg and /proc/uptime
+// (proc_stat and friends). Programs such as htop treat a refused /proc/stat as fatal. sysinfo()
+// is still allowed, so these files are synthesized from it: CPU ticks are USER_HZ since boot,
+// split into busy and idle by the 1-minute load average.
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME 7
+#endif
+
+static int is_synthetic_proc_path(const char *path) {
+    if (!path) return 0;
+    return strcmp(path, "/proc/stat") == 0 || strcmp(path, "/proc/loadavg") == 0 ||
+           strcmp(path, "/proc/uptime") == 0;
+}
+
+static size_t proc_append_line(char *buf, size_t cap, size_t used, const char *fmt, ...) {
+    char line[192];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return used;
+    return cortex_append(buf, cap, used, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+}
+
+static size_t format_proc_stat(char *buf, size_t cap) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 128) ncpu = 128; // one line per CPU in a bounded buffer
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0 || hz > 1000000) hz = 100;
+
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) clock_gettime(CLOCK_MONOTONIC, &ts);
+    unsigned long long ticks = (unsigned long long)ts.tv_sec * (unsigned long long)hz +
+                               (unsigned long long)ts.tv_nsec / (1000000000ULL / (unsigned long long)hz);
+
+    struct sysinfo si;
+    memset(&si, 0, sizeof(si));
+    double load = 0;
+    if (sysinfo(&si) == 0) load = (double)si.loads[0] / 65536.0;
+    if (load < 0) load = 0;
+    if (load > (double)ncpu) load = (double)ncpu;
+    unsigned long long busy = (unsigned long long)((double)ticks * load / (double)ncpu);
+    if (busy > ticks) busy = ticks;
+    unsigned long long idle = ticks - busy;
+    unsigned long long nc = (unsigned long long)ncpu;
+
+    size_t used = proc_append_line(buf, cap, 0, "cpu  %llu 0 0 %llu 0 0 0 0 0 0\n", busy * nc, idle * nc);
+    for (long i = 0; i < ncpu; i++) {
+        used = proc_append_line(buf, cap, used, "cpu%ld %llu 0 0 %llu 0 0 0 0 0 0\n", i, busy, idle);
+    }
+    unsigned long long btime = 0;
+    if (si.uptime > 0) {
+        time_t now = time(NULL);
+        if (now > si.uptime) btime = (unsigned long long)(now - si.uptime);
+    }
+    used = proc_append_line(buf, cap, used, "intr 0 0 0\n");
+    used = proc_append_line(buf, cap, used, "ctxt 0\n");
+    used = proc_append_line(buf, cap, used, "btime %llu\n", btime);
+    used = proc_append_line(buf, cap, used, "processes %llu\n", (unsigned long long)si.procs);
+    used = proc_append_line(buf, cap, used, "procs_running %u\n", si.procs > 0 ? 1u : 0u);
+    used = proc_append_line(buf, cap, used, "procs_blocked 0\n");
+    used = proc_append_line(buf, cap, used, "softirq 0 0 0\n");
+    return used;
+}
+
+static size_t format_proc_loadavg(char *buf, size_t cap) {
+    struct sysinfo si;
+    memset(&si, 0, sizeof(si));
+    double one = 0, five = 0, fifteen = 0;
+    unsigned procs = 0;
+    if (sysinfo(&si) == 0) {
+        one = (double)si.loads[0] / 65536.0;
+        five = (double)si.loads[1] / 65536.0;
+        fifteen = (double)si.loads[2] / 65536.0;
+        procs = (unsigned)si.procs;
+    }
+    int n = snprintf(buf, cap, "%.2f %.2f %.2f 1/%u %u\n", one, five, fifteen, procs, procs);
+    return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1) : 0;
+}
+
+static size_t format_proc_uptime(char *buf, size_t cap) {
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) clock_gettime(CLOCK_MONOTONIC, &ts);
+    double up = (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+    int n = snprintf(buf, cap, "%.2f 0.00\n", up);
+    return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1) : 0;
+}
+
+static size_t format_synthetic_proc(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap == 0) return 0;
+    if (strcmp(path, "/proc/stat") == 0) return format_proc_stat(buf, cap);
+    if (strcmp(path, "/proc/loadavg") == 0) return format_proc_loadavg(buf, cap);
+    if (strcmp(path, "/proc/uptime") == 0) return format_proc_uptime(buf, cap);
+    return 0;
+}
+
+static int open_synthetic_proc_path(const char *pathname, int flags) {
+    if ((flags & O_ACCMODE) != O_RDONLY) {
+        errno = EACCES;
+        return -1;
+    }
+    char content[16384];
+    size_t len = format_synthetic_proc(pathname, content, sizeof(content));
+    if (len == 0) {
+        errno = ENOENT;
+        return -1;
+    }
+    int fd = -1;
+#ifdef __NR_memfd_create
+    fd = (int)syscall(__NR_memfd_create, "cortex_proc", MFD_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t w = write(fd, content, len);
+        if (w == (ssize_t)len && lseek(fd, 0, SEEK_SET) == 0) {
+            if ((flags & O_CLOEXEC) == 0) fcntl(fd, F_SETFD, 0);
+            return fd;
+        }
+        syscall(SYS_close, fd);
+    }
+#endif
+    int pfd[2];
+    if (pipe2(pfd, (flags & O_CLOEXEC) ? O_CLOEXEC : 0) == 0) {
+        ssize_t w = write(pfd[1], content, len);
+        syscall(SYS_close, pfd[1]);
+        if (w == (ssize_t)len) return pfd[0];
+        syscall(SYS_close, pfd[0]);
+    }
+    errno = EACCES;
+    return -1;
+}
+
+static void fill_synthetic_proc_path_stat(const char *path, struct stat *st) {
+    char content[16384];
+    size_t len = format_synthetic_proc(path, content, sizeof(content));
+    if (len == 0) len = 1;
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFREG | 0444;
+    st->st_nlink = 1;
+    st->st_uid = 0;
+    st->st_gid = 0;
+    st->st_ino = 0x70726f63UL;
+    st->st_blksize = 4096;
+    st->st_size = (off_t)len;
+}
+
+static void fill_synthetic_proc_path_statx(const char *path, struct statx *sx) {
+    char content[16384];
+    size_t len = format_synthetic_proc(path, content, sizeof(content));
+    if (len == 0) len = 1;
+    memset(sx, 0, sizeof(*sx));
+    sx->stx_mask = STATX_BASIC_STATS;
+    sx->stx_blksize = 4096;
+    sx->stx_nlink = 1;
+    sx->stx_uid = 0;
+    sx->stx_gid = 0;
+    sx->stx_mode = S_IFREG | 0444;
+    sx->stx_ino = 0x70726f63ULL;
+    sx->stx_size = (uint64_t)len;
+}
+
+static int is_proc_fallback_path(const char *path) {
+    return is_proc_version_path(path) || is_synthetic_proc_path(path);
+}
+
+static int open_proc_fallback(const char *path, int flags) {
+    if (is_proc_version_path(path)) return open_synthetic_proc_version(flags);
+    return open_synthetic_proc_path(path, flags);
+}
+
+static void fill_proc_fallback_stat(const char *path, struct stat *st) {
+    if (is_proc_version_path(path)) {
+        fill_synthetic_proc_version_stat(st);
+    } else {
+        fill_synthetic_proc_path_stat(path, st);
+    }
+}
+
+static void fill_proc_fallback_statx(const char *path, struct statx *sx) {
+    if (is_proc_version_path(path)) {
+        fill_synthetic_proc_version_statx(sx);
+    } else {
+        fill_synthetic_proc_path_statx(path, sx);
+    }
+}
+
 #ifndef O_TMPFILE
 #define O_TMPFILE (020000000 | 00200000)
 #endif
@@ -264,8 +451,8 @@ int open(const char *pathname, int flags, ...) {
     int is_home = path_is_home_at(AT_FDCWD, target);
     int fd = orig_open(target, flags);
     if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(AT_FDCWD, target, flags, 0, 0);
-    if (fd < 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fd = open_synthetic_proc_version(flags);
+    if (fd < 0 && is_proc_version_fallback_err(errno) && is_proc_fallback_path(pathname)) {
+        fd = open_proc_fallback(pathname, flags);
         is_home = 0;
     }
     if (fd >= 0) home_fd_set(fd, is_home);
@@ -306,8 +493,8 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     int is_home = path_is_home_at(dirfd, target);
     int fd = orig_openat(dirfd, target, flags);
     if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(dirfd, target, flags, 0, 0);
-    if (fd < 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fd = open_synthetic_proc_version(flags);
+    if (fd < 0 && is_proc_version_fallback_err(errno) && is_proc_fallback_path(pathname)) {
+        fd = open_proc_fallback(pathname, flags);
         is_home = 0;
     }
     if (fd >= 0) home_fd_set(fd, is_home);
@@ -382,16 +569,16 @@ int openat2(int dirfd, const char *pathname, cortex_open_how_arg_t how, size_t u
     if (orig_openat2) {
         int ret = orig_openat2(dirfd, target, how, usize);
         if (ret < 0 && how && (how->flags & O_ACCMODE) == O_RDONLY &&
-            is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-            return open_synthetic_proc_version((int)(how->flags & 0xffffffffu));
+            is_proc_version_fallback_err(errno) && is_proc_fallback_path(pathname)) {
+            return open_proc_fallback(pathname, (int)(how->flags & 0xffffffffu));
         }
         if (ret >= 0 || errno != ENOSYS) return ret;
     }
 #ifdef __NR_openat2
     long sret = call_orig_syscall(__NR_openat2, (unsigned long)dirfd, (unsigned long)target, (unsigned long)how, (unsigned long)usize, 0, 0);
     if (sret < 0 && how && (how->flags & O_ACCMODE) == O_RDONLY &&
-        is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        return open_synthetic_proc_version((int)(how->flags & 0xffffffffu));
+        is_proc_version_fallback_err(errno) && is_proc_fallback_path(pathname)) {
+        return open_proc_fallback(pathname, (int)(how->flags & 0xffffffffu));
     }
     if (sret >= 0 || errno != ENOSYS) {
         return (int)sret;
@@ -467,11 +654,11 @@ FILE *fopen(const char *pathname, const char *mode) {
             errno = EACCES;
         }
     }
-    if (!f && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+    if (!f && is_proc_version_fallback_err(errno) && is_proc_fallback_path(pathname)) {
         if (mode && (mode[0] != 'r' || strchr(mode, '+'))) {
             errno = EACCES;
         } else {
-            int pfd = open_synthetic_proc_version(O_RDONLY | ((mode && strchr(mode, 'e')) ? O_CLOEXEC : 0));
+            int pfd = open_proc_fallback(pathname, O_RDONLY | ((mode && strchr(mode, 'e')) ? O_CLOEXEC : 0));
             if (pfd >= 0) {
                 f = fdopen(pfd, mode ? mode : "r");
                 if (!f) close(pfd);
@@ -691,8 +878,8 @@ int stat(const char *pathname, struct stat *statbuf) {
         const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
         if (retry) ret = orig_stat(retry, statbuf);
     }
-    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fill_synthetic_proc_version_stat(statbuf);
+    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_fallback_path(pathname)) {
+        fill_proc_fallback_stat(pathname, statbuf);
         errno = 0;
         return 0;
     }
@@ -821,8 +1008,8 @@ int lstat(const char *pathname, struct stat *statbuf) {
         readlink_result_may_change(pathname, (long long)statbuf->st_size)) {
         link_size_as_read(AT_FDCWD, pathname, target, statbuf);
     }
-    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fill_synthetic_proc_version_stat(statbuf);
+    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_fallback_path(pathname)) {
+        fill_proc_fallback_stat(pathname, statbuf);
         errno = 0;
         return 0;
     }
@@ -849,8 +1036,8 @@ int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
         readlink_result_may_change(pathname, (long long)statbuf->st_size)) {
         link_size_as_read(dirfd, pathname, target, statbuf);
     }
-    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fill_synthetic_proc_version_stat(statbuf);
+    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_fallback_path(pathname)) {
+        fill_proc_fallback_stat(pathname, statbuf);
         errno = 0;
         return 0;
     }
@@ -868,8 +1055,8 @@ int fstat(int fd, struct stat *statbuf) {
 }
 
 static int maybe_proc_version_stat(int ret, const char *pathname, void *statbuf) {
-    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fill_synthetic_proc_version_stat((struct stat *)statbuf);
+    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_fallback_path(pathname)) {
+        fill_proc_fallback_stat(pathname, (struct stat *)statbuf);
         return 0;
     }
     return ret;
@@ -944,8 +1131,8 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
     char buf[PATH_MAX];
     const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
     int ret = orig_statx ? orig_statx(dirfd, target, flags, mask, statxbuf) : -1;
-    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fill_synthetic_proc_version_statx(statxbuf);
+    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_fallback_path(pathname)) {
+        fill_proc_fallback_statx(pathname, statxbuf);
         errno = 0;
         return 0;
     }
