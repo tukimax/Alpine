@@ -109,6 +109,31 @@ static int in_root(const struct gosys_hdr *h, const char *p) {
     return p[n] == '/' || p[n] == '\0';
 }
 
+// The length of the rootfs's other spelling that `p` starts with (/data/data/PKG for /data/user/0/PKG
+// and the other way, hook/paths.c), or 0. The kernel answers getcwd() with either.
+static u64 alias_len(const struct gosys_hdr *h, const char *p, u64 lim) {
+    u64 rl = h->root_len;
+    const char *root = hstr(h, h->root_off);
+    const char *from, *to;
+    u64 fl, tl;
+    if (rl > 13 && root[0] == '/' && root[1] == 'd' && root[5] == '/' && root[6] == 'u') {
+        from = "/data/user/0/"; fl = 13; to = "/data/data/"; tl = 11;
+    } else if (rl > 11 && root[0] == '/' && root[1] == 'd' && root[5] == '/' && root[6] == 'd') {
+        from = "/data/data/"; fl = 11; to = "/data/user/0/"; tl = 13;
+    } else {
+        return 0;
+    }
+    for (u64 i = 0; i < fl; i++)
+        if (root[i] != from[i]) return 0;
+    // p[i] past lim (a buffer that is not NUL-terminated) counts as its end
+    for (u64 i = 0; i < tl; i++)
+        if (i >= lim || p[i] != to[i]) return 0;
+    for (u64 i = fl; i < rl; i++)
+        if (tl + i - fl >= lim || p[tl + i - fl] != root[i]) return 0;
+    u64 n = tl + rl - fl;
+    return (n >= lim || p[n] == '/' || p[n] == '\0') ? n : 0;
+}
+
 // Android's own mounts and files, which must never be redirected into the rootfs (hook/paths.c)
 static int is_host_path(const char *path) {
     switch (path[1]) {
@@ -148,6 +173,14 @@ static const char *rw_path(const struct gosys_hdr *h, const char *path, char *bu
         return buf;
     }
     if (in_root(h, path)) return path;
+    u64 al = path[1] == 'd' ? alias_len(h, path, ~(u64)0) : 0;
+    if (al) { // the rootfs, spelled the other way: the hook's spelling, so that execve() finds it in the rootfs
+        u64 rest = slen(path + al);
+        if (rl + rest + 1 > cap) return path;
+        mcopy(buf, root, rl);
+        mcopy(buf + rl, path + al, rest + 1);
+        return buf;
+    }
     if (pre(path, "/dev/shm", 8)) {
         u64 rest = slen(path + 8);
         if (rl + 8 + rest + 1 > cap) return path;
@@ -322,10 +355,17 @@ static void put_slot(const struct gosys_hdr *h, u32 held) {
 static i64 unmap_prefix(const struct gosys_hdr *h, char *buf, i64 n, int nul) {
     u64 rl = h->root_len;
     const char *root = hstr(h, h->root_off);
-    if (rl == 0 || n <= 0 || (u64)n < rl + (nul ? 1 : 0)) return n;
-    for (u64 i = 0; i < rl; i++)
-        if (buf[i] != root[i]) return n;
+    if (rl == 0 || n <= 0) return n;
     u64 end = (u64)n - (nul ? 1 : 0); // the path's own length
+    int same = end >= rl;
+    for (u64 i = 0; same && i < rl; i++)
+        if (buf[i] != root[i]) same = 0;
+    if (!same) {
+        // the other spelling of the rootfs (getcwd() answers with the one the kernel resolved)
+        u64 al = alias_len(h, buf, end);
+        if (al == 0) return n;
+        rl = al;
+    }
     if (end == rl) { // exactly the rootfs
         buf[0] = '/';
         if (nul) {
