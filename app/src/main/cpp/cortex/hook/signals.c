@@ -229,7 +229,14 @@ static void cortex_sigtrap_handler(int sig, siginfo_t *info, void *ctx) {
                 a[idx] = (unsigned long)rewrite_path_in_root(p, buf + (k ? PATH_MAX / 2 : 0), PATH_MAX / 2);
             }
         }
+        int saved_errno = errno;
         long r = cortex_trap_syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+        // cortex_trap_syscall is libc's syscall(), which reports a failure as -1 with errno set;
+        // the "svc #0" this trap replaced returned the kernel's own -errno in x0, and the code
+        // after the site reads that. Without this, a missing file (ENOENT) looked like -1/-EPERM
+        // to bun, so its first run could not create its own config files.
+        if (r == -1) r = -errno;
+        errno = saved_errno;
         uctx->uc_mcontext.regs[0] = (uint64_t)r;
         uctx->uc_mcontext.pc = pc + 4;
         return;
