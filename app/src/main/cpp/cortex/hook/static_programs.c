@@ -267,8 +267,10 @@ static void static_marker(const struct stat *st, char *buf, size_t size) {
     fingerprint = go_blob_fingerprint();
     if (go_disabled()) off = " off";
 #endif
-    snprintf(buf, size, "3 %lld %lld.%09ld %08x %s%s", (long long)st->st_size, (long long)st->st_mtim.tv_sec,
-             (long)st->st_mtim.tv_nsec, fingerprint, g_cortex_root, off);
+    // The runner path is part of the answer and changes when the APK is updated: without it in the
+    // marker the program kept the old /data/app/... path and every exec through it failed ENOENT.
+    snprintf(buf, size, "3 %lld %lld.%09ld %08x %s %s%s", (long long)st->st_size, (long long)st->st_mtim.tv_sec,
+             (long)st->st_mtim.tv_nsec, fingerprint, g_cortex_root, g_exec_runner, off);
 }
 
 // Makes a static program safe to start (see above). Runs before every start of one, so a program
