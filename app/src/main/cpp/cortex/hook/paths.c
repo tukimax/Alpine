@@ -1,24 +1,22 @@
 // Part of libcortex-hook.so, included by cortex-hook.c (one translation unit, so the
 // parts share their static functions and are built with the same command as before).
 //
-// Path translation: Ubuntu paths (/usr, /etc, ...) mapped into the rootfs, Android's own mounts
+// Path translation: guest paths (/usr, /etc, ...) mapped into the rootfs, Android's own mounts
 // left alone, and the library directories of the rootfs.
 
 // ---- Path translation -------------------------------------------------------------------
-// Pure string functions (no syscalls), so tests/native can check them directly. They run on
-// every file-system call, so they avoid snprintf and compute the rootfs prefix length once.
+// Pure string functions (no syscalls). They run on every file-system call, so they avoid snprintf
+// and compute the rootfs prefix length once.
 
 static char g_cortex_root[PATH_MAX] = {0};
 static size_t g_cortex_root_len = 0;
 
-#ifndef CORTEX_HOST_TEST
 // Whether this process is a bun binary: the exec code sets the CORTEX_BUN marker for it (exec.c
 // bun_real_env()). Its raw path-carrying system calls are mapped by the call sites patched in its
 // file (bun_syscalls.c), so the /proc/self/fd/N links it reads can answer the guest paths its user
 // interface shows; for every other program they stay real, as its raw calls need them. Set by
 // init_cortex_hook() in setup.c.
 int g_bun_program = 0;
-#endif
 
 static size_t cortex_append(char *out, size_t outsz, size_t used, const char *s, size_t len);
 
@@ -142,7 +140,7 @@ static int is_android_host_path(const char *path) {
     }
 }
 
-// Maps an absolute Ubuntu path into the rootfs. Returns `path` (possibly advanced past
+// Maps an absolute guest path into the rootfs. Returns `path` (possibly advanced past
 // redundant leading "/" and "/." components) when it needs no change, else `buffer`.
 static const char *rewrite_path_in_root(const char *path, char *buffer, size_t bufsize) {
     if (!path) return NULL;
@@ -191,7 +189,7 @@ static const char *rewrite_path_in_root(const char *path, char *buffer, size_t b
         return path;
     }
 
-    // Any other absolute path belongs to Cortex rootfs (/boot, /media, /snap, /etc, /usr, ...)
+    // Any other absolute path belongs to Cortex rootfs (/boot, /media, /etc, /usr, ...)
     size_t n = cortex_append(buffer, bufsize, 0, g_cortex_root, g_cortex_root_len);
     cortex_append(buffer, bufsize, n, path, strlen(path));
     return buffer;
@@ -223,56 +221,12 @@ static int usrmerge_alt_path(const char *sub, char *alt, size_t altsz) {
     return pair;
 }
 
-// Whether postprocess_readlink() below can change a link's target of length target_len, read
-// through linkpath: only a target that starts with the rootfs path (at least that long) or a relative
-// one into /etc/alternatives. From a directory next to it under /etc that is at least
-// "../alternatives" (15 characters), from /etc/alternatives itself any "../", and from anywhere else
-// at least "../etc/alternatives" (19: the link is one directory below /, deeper ones need more).
-// lstat() of a link reads it only then, to report its rewritten length; the links of /usr/lib
-// (libssl.so.3 -> libssl.so.3.0.0 and the like, 15 to 18 characters) are not read a second time.
-static int readlink_result_may_change(const char *linkpath, long long target_len) {
-    if (g_cortex_root_len > 0 && target_len >= (long long)g_cortex_root_len) return 1;
-    if (!linkpath || linkpath[0] != '/') return 0;
-    if (strncmp(linkpath, "/etc/alternatives", 17) == 0) return target_len >= 2;
-    // "/usr/../etc/x", "//etc/x": where the link is is not read off the start of such a path
-    if (strncmp(linkpath, "/etc/", 5) == 0 || strstr(linkpath, "/..") || strstr(linkpath, "//")) return target_len >= 15;
-    return target_len >= 19;
-}
-
-// Helper for path normalization
-static void normalize_path(char *path) {
-    if (!path || !*path) return;
-    int is_abs = (path[0] == '/');
-    char *stack[128];
-    int top = 0;
-
-    char tmp[4096];
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
-
-    char *saveptr = NULL;
-    char *tok = strtok_r(tmp, "/", &saveptr);
-    while (tok) {
-        if (strcmp(tok, ".") == 0) {
-            // ignore
-        } else if (strcmp(tok, "..") == 0) {
-            if (top > 0) top--;
-        } else {
-            if (top < 128) stack[top++] = tok;
-        }
-        tok = strtok_r(NULL, "/", &saveptr);
-    }
-
-    char *dst = path;
-    if (is_abs) *dst++ = '/';
-    for (int i = 0; i < top; i++) {
-        size_t len = strlen(stack[i]);
-        memcpy(dst, stack[i], len);
-        dst += len;
-        if (i + 1 < top) *dst++ = '/';
-    }
-    if (dst == path && is_abs) *dst++ = '/';
-    *dst = '\0';
+// Whether postprocess_readlink() below can change a link's target of length target_len: only one
+// that starts with the rootfs path does, so it is at least that long. lstat() of a link reads it
+// only then, to report its rewritten length; the links of /usr/lib (libssl.so.3 -> libssl.so.3.0.0
+// and the like, 15 to 18 characters) are not read a second time.
+static int readlink_result_may_change(long long target_len) {
+    return g_cortex_root_len > 0 && target_len >= (long long)g_cortex_root_len;
 }
 
 // /proc/self/fd/N, /proc/thread-self/fd/N and /proc/PID/fd/N: the real path of an open file. A program
@@ -301,16 +255,13 @@ static int is_proc_fd_link(const char *path) {
     return *p == '\0';
 }
 
-static ssize_t postprocess_readlink(const char *linkpath, char *buf, ssize_t ret, size_t bufsiz) {
+static ssize_t postprocess_readlink(const char *linkpath, char *buf, ssize_t ret) {
     if (ret <= 0) return ret;
 
-    // 1. Strip g_cortex_root if target starts with it. The links of /proc/self/fd/N stay real for
+    // Strip g_cortex_root if target starts with it. The links of /proc/self/fd/N stay real for
     // programs whose raw system calls go on with the path (see above); a bun binary's are mapped
     // at the call sites, so its links answer the guest path.
-    int strip = !is_proc_fd_link(linkpath);
-#ifndef CORTEX_HOST_TEST
-    if (!strip) strip = g_bun_program != 0;
-#endif
+    int strip = g_bun_program != 0 || !is_proc_fd_link(linkpath);
     if (g_cortex_root_len > 0 && strip) {
         size_t rlen = g_cortex_root_len;
         const char *prefix = g_cortex_root;
@@ -334,47 +285,10 @@ static ssize_t postprocess_readlink(const char *linkpath, char *buf, ssize_t ret
         }
     }
 
-    // 2. Normalize relative alternatives links. The result can only start with /etc/alternatives
-    // (or the link be in it) when "alternatives" is in the target or in the link's own path: the
-    // normalized path is made of their components. Most relative links have neither (the ones of
-    // /usr/lib and /usr/share/doc), and these skip the copies and the normalization, which were a
-    // tenth of what "cp -a" of a tree of them cost.
-    if (linkpath && linkpath[0] == '/' && (size_t)ret < PATH_MAX && ret >= 2 && buf[0] == '.' && buf[1] == '.' &&
-        (memmem(buf, (size_t)ret, "alternatives", 12) != NULL || strstr(linkpath, "alternatives") != NULL)) {
-        char link_copy[PATH_MAX];
-        memcpy(link_copy, buf, ret);
-        link_copy[ret] = '\0';
-
-        if (strncmp(link_copy, "..", 2) == 0) {
-            char parent[PATH_MAX];
-            snprintf(parent, sizeof(parent), "%s", linkpath);
-            char *last_slash = strrchr(parent, '/');
-            if (last_slash) {
-                if (last_slash == parent) {
-                    *(last_slash + 1) = '\0';
-                } else {
-                    *last_slash = '\0';
-                }
-            }
-            char combined[PATH_MAX * 2];
-            snprintf(combined, sizeof(combined), "%s/%s", parent, link_copy);
-            normalize_path(combined);
-
-            if (strncmp(combined, "/etc/alternatives", 17) == 0 ||
-                strncmp(linkpath, "/etc/alternatives", 17) == 0) {
-                size_t clen = strlen(combined);
-                if (clen <= bufsiz) {
-                    memcpy(buf, combined, clen);
-                    return (ssize_t)clen;
-                }
-            }
-        }
-    }
-
     return ret;
 }
 
-// Android's SELinux label, which the xattr hooks keep away from Ubuntu programs.
+// Android's SELinux label, which the xattr hooks keep away from guest programs.
 static const char k_selinux_xattr[] = "security.selinux";
 
 static int is_selinux_xattr(const char *name) {
@@ -399,16 +313,11 @@ static ssize_t drop_selinux_xattr(char *list, ssize_t len) {
     return out;
 }
 
-// Library directories of the rootfs, in the order ld.so searches them. ld.so tries every
-// directory for every library, so the multiarch ones that hold nearly all libraries come first
-// (as in glibc's own default order). Keep in sync with Environment.kt, 00-env.sh and su.sh.
+// Library directories of the rootfs: those musl's ld.so searches. go_programs.c picks entries of
+// this list by index (for the --library-path it hands the programs a Go binary starts), and
+// SessionLauncher.kt exports the same ones in LD_LIBRARY_PATH.
 static const char *const k_rootfs_lib_dirs[] = {
-    "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
-    "/lib/arm-linux-gnueabihf", "/usr/lib/arm-linux-gnueabihf",
     "/lib", "/usr/lib", "/usr/local/lib",
-    "/usr/lib/systemd", "/lib/systemd",
-    "/usr/lib/aarch64-linux-gnu/systemd", "/lib/aarch64-linux-gnu/systemd",
-    "/usr/lib/arm-linux-gnueabihf/systemd", "/lib/arm-linux-gnueabihf/systemd",
 };
 
 // Whether the ':'-separated list holds the directory dir[0..dir_len) as one of its entries.

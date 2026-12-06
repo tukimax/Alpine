@@ -53,8 +53,6 @@ static int listening_port_is_reported(int chosen, int port, int ephemeral_low) {
     return chosen && port > 0 && port < ephemeral_low;
 }
 
-#ifndef CORTEX_HOST_TEST
-
 // The kernel's range, read once (raw system calls: nothing of this library runs again)
 static int kernel_ephemeral_port_low(void) {
     static int low = 0;
@@ -509,5 +507,3 @@ int socket(int domain, int type, int protocol) {
     if (fd >= 0) set_chosen_port_fd(fd, 0);
     return fd;
 }
-
-#endif /* !CORTEX_HOST_TEST */

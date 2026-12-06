@@ -4,8 +4,6 @@
 // execve() and posix_spawn(): rootfs programs through ld.so with the hook, scripts through their
 // interpreter, Android programs with Android's environment.
 
-#ifndef CORTEX_HOST_TEST
-
 // Runs before every exec, mostly in a child a shell has just forked: the copies write only the
 // string (cortex_copy_cstr), not the whole PATH_MAX buffer, since each page written there is a
 // copy-on-write fault.
@@ -249,8 +247,8 @@ static int run_execve(orig_execve_f_type f, const char *path, char *const argv[]
     return f(path, argv, envp);
 }
 
-// Scripts interpreted inside Ubuntu must receive the Ubuntu-visible path rather than the
-// Android backing path ($CORTEX_ROOT/...), so symlinks and ESM module URLs do not leak it (#81).
+// Scripts interpreted inside the rootfs must receive the guest path rather than the Android
+// backing path ($CORTEX_ROOT/...), so symlinks and ESM module URLs do not leak it (#81).
 static int target_is_symlink(const char *path) {
     if (!path || path[0] == '\0') return 0;
     struct stat st;
@@ -259,26 +257,6 @@ static int target_is_symlink(const char *path) {
 
 static const char *script_arg_path(const char *caller_path, const char *target, const char *rewritten_interp) {
     return script_arg_path_for(caller_path, target, is_host_interpreter(rewritten_interp), target_is_symlink(target));
-}
-
-// ldconfig writes no cache in Cortex (its cache is for paths that ld.so opens without the hook), but the
-// exec code reads /etc/ld.so.conf(.d) again when /etc/ld.so.cache changes: "sudo ldconfig" after an
-// edit of a .conf file marks it changed, as the real ldconfig would by writing it.
-static void ldconfig_mark_cache(void) {
-    if (g_cortex_root[0] == '\0') return;
-    // what the real one does for its cache: the libraries are read (their RUNPATH), see runpath_conf_refresh()
-    runpath_conf_refresh();
-    char path[PATH_MAX];
-    size_t n = cortex_append(path, sizeof(path), 0, g_cortex_root, g_cortex_root_len);
-    cortex_append(path, sizeof(path), n, "/etc/ld.so.cache", 16);
-    int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0) return;
-    syscall(SYS_utimensat, fd, NULL, NULL, 0);
-    syscall(SYS_close, fd);
-}
-
-static int is_ldconfig_name(const char *name) {
-    return strcmp(name, "ldconfig") == 0 || strcmp(name, "ldconfig.real") == 0;
 }
 
 static int cortex_execve(const char *filename, char *const argv[], char *const envp[], int depth) {
@@ -306,48 +284,23 @@ static int cortex_execve(const char *filename, char *const argv[], char *const e
     prog_name = (prog_name != NULL) ? prog_name + 1 : target;
 
     // Intercept utilities that fail or cause issues in unprivileged Android environment
-    if (strcmp(f_base, "ldconfig") == 0 ||
-        strcmp(f_base, "ldconfig.real") == 0 ||
-        strcmp(f_base, "systemd-machine-id-setup") == 0 ||
+    if (strcmp(f_base, "systemd-machine-id-setup") == 0 ||
         strcmp(f_base, "systemd-tmpfiles") == 0 ||
-        strcmp(f_base, "start-stop-daemon") == 0 ||
         strcmp(f_base, "mandb") == 0 ||
         strcmp(f_base, "mandb.real") == 0 ||
         strcmp(f_base, "update-mime-database") == 0 ||
         strcmp(f_base, "update-desktop-database") == 0 ||
         strcmp(f_base, "install-info") == 0 ||
         strcmp(f_base, "install-sgmlcatalog") == 0 ||
-        strcmp(prog_name, "ldconfig") == 0 ||
-        strcmp(prog_name, "ldconfig.real") == 0 ||
         strcmp(prog_name, "systemd-machine-id-setup") == 0 ||
         strcmp(prog_name, "systemd-tmpfiles") == 0 ||
-        strcmp(prog_name, "start-stop-daemon") == 0 ||
         strcmp(prog_name, "mandb") == 0 ||
         strcmp(prog_name, "mandb.real") == 0 ||
         strcmp(prog_name, "update-mime-database") == 0 ||
         strcmp(prog_name, "update-desktop-database") == 0 ||
         strcmp(prog_name, "install-info") == 0 ||
         strcmp(prog_name, "install-sgmlcatalog") == 0) {
-        if (is_ldconfig_name(f_base) || is_ldconfig_name(prog_name)) ldconfig_mark_cache();
         _exit(0);
-    }
-    if (strcmp(f_base, "mountpoint") == 0 || strcmp(prog_name, "mountpoint") == 0) {
-        int is_virtual_fs = 0;
-        for (int i = 1; argv && argv[i]; i++) {
-            if (strcmp(argv[i], "/proc") == 0 || strcmp(argv[i], "/proc/") == 0 ||
-                strcmp(argv[i], "/sys") == 0 || strcmp(argv[i], "/sys/") == 0 ||
-                strcmp(argv[i], "/dev") == 0 || strcmp(argv[i], "/dev/") == 0 ||
-                strcmp(argv[i], "/dev/pts") == 0) {
-                is_virtual_fs = 1;
-                break;
-            }
-        }
-        if (is_virtual_fs) {
-            _exit(0);
-        }
-    }
-    if (strcmp(f_base, "policy-rc.d") == 0 || strcmp(prog_name, "policy-rc.d") == 0) {
-        _exit(101);
     }
 
     // A static program inside the rootfs, to be made safe to start (prepare_static_program)
@@ -375,7 +328,7 @@ static int cortex_execve(const char *filename, char *const argv[], char *const e
         if (probe.is_bun) prepare_bun_syscalls(elf_target);
 #endif
 
-        // 1. Transparently route dynamically linked glibc ELF binaries through ld.so
+        // 1. Transparently route dynamically linked ELF binaries through ld.so
         // Note: Statically linked binaries (PT_INTERP absent, e.g. Meta Muse Code) must execute directly!
         if (probe.is_dynamic) {
             char ld_so[PATH_MAX];
@@ -672,8 +625,6 @@ static void prepare_exec_in_parent(int level) {
             cortex_hook_library(hook_buf, sizeof(hook_buf));
             struct stat st;
             probe_fstat(-1, &st); // looks fstat() up; -1 only fails with EBADF
-            char conf[PATH_MAX * 2];
-            ldconf_dirs(conf, sizeof(conf)); // ld.so.conf read here, so the children only compare times
         }
         if (level >= 2) rehearse_exec();
     }
@@ -968,52 +919,13 @@ static int cortex_posix_spawn(pid_t *pid, const char *path,
 
     const char *prog_name = exec_prog_name(target);
 
-    if (strcmp(f_base, "ldconfig") == 0 ||
-        strcmp(f_base, "ldconfig.real") == 0 ||
-        strcmp(f_base, "systemd-machine-id-setup") == 0 ||
+    if (strcmp(f_base, "systemd-machine-id-setup") == 0 ||
         strcmp(f_base, "systemd-tmpfiles") == 0 ||
-        strcmp(f_base, "start-stop-daemon") == 0 ||
-        strcmp(prog_name, "ldconfig") == 0 ||
-        strcmp(prog_name, "ldconfig.real") == 0 ||
         strcmp(prog_name, "systemd-machine-id-setup") == 0 ||
-        strcmp(prog_name, "systemd-tmpfiles") == 0 ||
-        strcmp(prog_name, "start-stop-daemon") == 0) {
+        strcmp(prog_name, "systemd-tmpfiles") == 0) {
         pid_t child = fork();
         if (child == 0) {
-            if (is_ldconfig_name(f_base) || is_ldconfig_name(prog_name)) ldconfig_mark_cache();
             _exit(0);
-        } else if (child > 0) {
-            if (pid) *pid = child;
-            return 0;
-        }
-        return errno;
-    }
-    if (strcmp(f_base, "mountpoint") == 0 || strcmp(prog_name, "mountpoint") == 0) {
-        int is_virtual_fs = 0;
-        for (int i = 1; argv && argv[i]; i++) {
-            if (strcmp(argv[i], "/proc") == 0 || strcmp(argv[i], "/proc/") == 0 ||
-                strcmp(argv[i], "/sys") == 0 || strcmp(argv[i], "/sys/") == 0 ||
-                strcmp(argv[i], "/dev") == 0 || strcmp(argv[i], "/dev/") == 0 ||
-                strcmp(argv[i], "/dev/pts") == 0) {
-                is_virtual_fs = 1;
-                break;
-            }
-        }
-        if (is_virtual_fs) {
-            pid_t child = fork();
-            if (child == 0) {
-                _exit(0);
-            } else if (child > 0) {
-                if (pid) *pid = child;
-                return 0;
-            }
-            return errno;
-        }
-    }
-    if (strcmp(f_base, "policy-rc.d") == 0 || strcmp(prog_name, "policy-rc.d") == 0) {
-        pid_t child = fork();
-        if (child == 0) {
-            _exit(101);
         } else if (child > 0) {
             if (pid) *pid = child;
             return 0;
@@ -1052,7 +964,7 @@ static int cortex_posix_spawn(pid_t *pid, const char *path,
     ld_so[0] = '\0';
     int has_ld_so = probe.is_dynamic ? find_dynamic_linker_for_machine(g_cortex_root, probe.e_machine, ld_so, sizeof(ld_so)) : 0;
 
-    // Android programs get Android's environment, as execve() gives them: the glibc hook in
+    // Android programs get Android's environment, as execve() gives them: the hook in
     // LD_PRELOAD crashes them.
     char **new_envp = in_root ? ensure_hook_in_envp(orig_ep, elf_target) : clean_env_for_system(orig_ep);
     if (in_root && probe.is_bun) bun_real_env(new_envp);
@@ -1161,10 +1073,10 @@ int posix_spawnp(pid_t *pid, const char *file,
 }
 
 // ---- system(), popen() and pclose() ---------------------------------------------------------
-// glibc starts the shell of system() and popen() from inside the C library (its own posix_spawn and
+// The C library starts the shell of system() and popen() from inside itself (its own posix_spawn and
 // execve), where the hook's execve() is not called: the kernel ran the machine's /bin/sh, which on
-// Android is the system's own shell, and that one failed to link against Ubuntu's libraries
-// ("CANNOT LINK EXECUTABLE sh: ...libc.so has bad ELF magic", #49). They start Ubuntu's /bin/sh here.
+// Android is the system's own shell, and that one failed to link against the rootfs' libraries
+// ("CANNOT LINK EXECUTABLE sh: ...libc.so has bad ELF magic", #49). They start the rootfs' /bin/sh here.
 
 extern char **environ;
 
@@ -1179,7 +1091,7 @@ static struct sigaction g_system_intr, g_system_quit;
 
 // system(3) as POSIX describes it: SIGINT and SIGQUIT ignored and SIGCHLD blocked while it waits
 int system(const char *command) {
-    if (!command) return access("/bin/sh", X_OK) == 0; // whether there is a shell (Ubuntu's)
+    if (!command) return access("/bin/sh", X_OK) == 0; // whether there is a shell
     pthread_mutex_lock(&g_system_lock);
     if (g_system_waiting++ == 0) {
         struct sigaction ignore;
@@ -1334,5 +1246,3 @@ int pclose(FILE *stream) {
     } while (r < 0 && errno == EINTR);
     return r < 0 ? -1 : status;
 }
-
-#endif /* !CORTEX_HOST_TEST */

@@ -3,8 +3,6 @@
 //
 // Opening, creating and inspecting files: open, fopen, temporary files, directories, the stat family.
 
-#ifndef CORTEX_HOST_TEST
-
 // Files of /proc that Android's SELinux policy keeps from apps (untrusted_app may not read
 // proc_version, proc_stat, proc_loadavg, proc_uptime, most of /proc/sys): where the kernel refuses
 // one, its content is made from what an app may ask for (uname(), sysinfo(), the clocks, the
@@ -971,7 +969,7 @@ static void link_size_as_read(int dirfd, const char *pathname, const char *targe
     char link_buf[PATH_MAX];
     ssize_t llen = orig_readlinkat ? orig_readlinkat(dirfd, target, link_buf, sizeof(link_buf) - 1) : -1;
     if (llen <= 0) return;
-    ssize_t post_len = postprocess_readlink(pathname, link_buf, llen, sizeof(link_buf));
+    ssize_t post_len = postprocess_readlink(pathname, link_buf, llen);
     if (post_len > 0) {
         if (keep) link_size_keep(statbuf, hash, (long long)post_len);
         statbuf->st_size = post_len;
@@ -994,7 +992,7 @@ int lstat(const char *pathname, struct stat *statbuf) {
         }
     }
     if (ret == 0 && statbuf && S_ISLNK(statbuf->st_mode) && g_cortex_root[0] != '\0' && target &&
-        readlink_result_may_change(pathname, (long long)statbuf->st_size)) {
+        readlink_result_may_change((long long)statbuf->st_size)) {
         link_size_as_read(AT_FDCWD, pathname, target, statbuf);
     }
     if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
@@ -1022,7 +1020,7 @@ int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
         }
     }
     if (ret == 0 && statbuf && (flags & AT_SYMLINK_NOFOLLOW) && S_ISLNK(statbuf->st_mode) && g_cortex_root[0] != '\0' && target &&
-        readlink_result_may_change(pathname, (long long)statbuf->st_size)) {
+        readlink_result_may_change((long long)statbuf->st_size)) {
         link_size_as_read(dirfd, pathname, target, statbuf);
     }
     if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
@@ -1181,5 +1179,3 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
     }
     return ret;
 }
-
-#endif /* !CORTEX_HOST_TEST */

@@ -18,8 +18,6 @@
 // Removed segments past that time, and those of processes that ended without removing theirs, are
 // deleted by the next shmget() that creates one.
 
-#ifndef CORTEX_HOST_TEST
-
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
@@ -549,5 +547,3 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
         return -1;
     }
 }
-
-#endif /* !CORTEX_HOST_TEST */

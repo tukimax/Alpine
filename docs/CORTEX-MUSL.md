@@ -83,11 +83,15 @@ Settings shows the engine as a read-only row: **Engine: Cortex (musl)**.
 ## Limitations
 
 - arm64 only (the app ships `arm64-v8a` only).
-- Dynamic musl programs are covered, and Go 1.19+ programs — static ones and
-  musl-linked dynamic ones such as Alpine's own `go` tool — are patched with
-  the vendored gosys trampoline, which maps their paths and answers
-  `/proc/self/exe`. Static C/C++/Rust programs still get only the seccomp
-  patch, not path mapping.
+- Dynamic musl programs are covered. Go 1.19+ programs (static ones and
+  musl-linked dynamic ones such as Alpine's own `go` tool) and static C, C++
+  and Rust programs are patched with the vendored gosys trampoline, which maps
+  their paths and answers `/proc/self/exe`. For a static C/C++/Rust program
+  only the call sites gosys recognises are mapped (`mov x8, #nr` or
+  `mov x8, xN` followed by `svc #0`), as many as fit in the padding between
+  its segments: the blocked system calls among the remaining sites get the
+  seccomp patch, and the others stay raw. No hook is loaded into such a
+  program, so it also sees the app's real uid and the real file owners.
 - Android's seccomp filter still applies. The hook has Cortex's SIGSYS handler
   for C programs, and the gosys code answers the same blocked system calls
   itself for Go programs (whose runtime takes over SIGSYS): the set*id family
@@ -95,8 +99,10 @@ Settings shows the engine as a read-only row: **Engine: Cortex (musl)**.
   so Go falls back to the plain calls. A program that makes other raw
   syscalls without going through libc or gosys can still be stopped by the
   kernel.
-- `getcwd()` and `/proc/self/exe` expose the backing app path in some cases
-  (the gosys-patched Go programs answer their own path). The bash prompt
-  strips `CORTEX_ROOT`, but tools that read those paths see the host path.
+- System calls that bypass both the hook and gosys see the host: inline
+  assembly in a dynamic program, or the unmapped sites of a static one. A raw
+  `getcwd` answers the backing app path. Calls through libc, and the
+  gosys-patched programs, answer the guest path. The bash prompt strips
+  `CORTEX_ROOT` from what it shows.
 - File ownership is emulated, as in Cortex. There is no real `mount`,
   systemd, or kernel module support.

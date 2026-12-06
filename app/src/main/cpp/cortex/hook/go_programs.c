@@ -179,11 +179,11 @@ static int go_make_header(struct gosys_hdr *h, const char *prog_path) {
             break;
         }
     }
-    // The directories the programs of an AArch64 rootfs load their libraries from
-    static const int dirs[] = { 0, 1, 4, 5, 6 };
+    // The directories the programs of the rootfs load their libraries from: all of
+    // k_rootfs_lib_dirs, in its order
     size_t used = 0;
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
-        const char *d = k_rootfs_lib_dirs[dirs[i]];
+    for (size_t i = 0; i < sizeof(k_rootfs_lib_dirs) / sizeof(k_rootfs_lib_dirs[0]); i++) {
+        const char *d = k_rootfs_lib_dirs[i];
         if (i > 0) used = cortex_append(buf, sizeof(buf), used, ":", 1);
         used = cortex_append(buf, sizeof(buf), used, g_cortex_root, g_cortex_root_len);
         used = cortex_append(buf, sizeof(buf), used, d, strlen(d));
@@ -196,7 +196,7 @@ static int go_make_header(struct gosys_hdr *h, const char *prog_path) {
         go_pack_str(h, &str_used, &h->exec_runner_off, &h->exec_runner_len, exec_runner, strlen(exec_runner));
     }
     if (h->ldso_len == 0 || h->runner_len == 0) {
-        h->runner_len = 0; // Ubuntu programs cannot be started
+        h->runner_len = 0; // the rootfs' programs cannot be started
         h->runner_off = 0;
     }
     return 0;

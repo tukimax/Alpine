@@ -4,14 +4,14 @@
 // Statically linked programs: their seccomp-blocked system calls are patched before they run.
 
 // ---- Static programs ----------------------------------------------------------------------
-// A statically linked program (gcc -static) carries its own copy of glibc, whose system calls the
-// preloaded hook never sees. The ones Android's seccomp filter answers with SIGSYS therefore kill it:
-// set_robust_list at start-up, clone3 for every thread, rseq, and the others the hook's SIGSYS
-// handler catches for dynamic programs. Before such a program runs, Cortex patches those call sites
-// in its file to what that handler answers (0 for set_robust_list and the set*id family, -ENOSYS,
-// which glibc falls back from, for the rest), as scripts/patch-bootstrap-ld.py does to the rootfs
-// ld.so and libc at build time. The scanning is a pure function over a buffer, so tests/native can
-// check it against the script.
+// A statically linked program (gcc -static) carries its own copy of the C library, whose system
+// calls the preloaded hook never sees. The ones Android's seccomp filter answers with SIGSYS
+// therefore kill it: set_robust_list at start-up, clone3 for every thread, rseq, and the others the
+// hook's SIGSYS handler catches for dynamic programs. Before such a program runs, Cortex patches
+// those call sites in its file to what that handler answers (0 for set_robust_list and the set*id
+// family, -ENOSYS, which the library falls back from, for the rest). The scanning is a pure function
+// over a buffer. (An AArch64 program gets the gosys code first, see go_programs.c; this is for the
+// sites that were left out, for a program it could not be added to, and for other machines.)
 
 #define CORTEX_STATIC_WINDOW 16 // instructions between "mov x8, #nr" and its "svc #0"
 

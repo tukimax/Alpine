@@ -10,8 +10,6 @@
 // for each interface, its name, flags and index (ioctl). An interface's hardware address is not given
 // to apps: its AF_PACKET entry has none, as on Android.
 
-#ifndef CORTEX_HOST_TEST
-
 #include <ifaddrs.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
@@ -382,5 +380,3 @@ struct if_nameindex *if_nameindex(void) {
     errno = saved;
     return res;
 }
-
-#endif /* !CORTEX_HOST_TEST */

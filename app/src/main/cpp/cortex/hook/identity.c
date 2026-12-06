@@ -3,8 +3,6 @@
 //
 // Fake root: user and group ids, the shadow lock, and passwd/group lookups from the rootfs.
 
-#ifndef CORTEX_HOST_TEST
-
 // The ids the programs see (ids.c): root's, unless the process changed them (su, runuser, a server
 // that drops to its user) or was started by one that had
 uid_t getuid(void) { return ids_now()->r; }
@@ -147,68 +145,17 @@ int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups) {
     return n;
 }
 
-#endif /* !CORTEX_HOST_TEST */
-
 static uid_t real_uid(void) {
-#ifdef CORTEX_HOST_TEST
-    return 10000;
-#else
     static uid_t (*orig_getuid)(void) = NULL;
     if (!orig_getuid) orig_getuid = (uid_t (*)(void))dlsym(RTLD_NEXT, "getuid");
     return orig_getuid ? orig_getuid() : 0;
-#endif
 }
 
 static gid_t real_gid(void) {
-#ifdef CORTEX_HOST_TEST
-    return 10000;
-#else
     static gid_t (*orig_getgid)(void) = NULL;
     if (!orig_getgid) orig_getgid = (gid_t (*)(void))dlsym(RTLD_NEXT, "getgid");
     return orig_getgid ? orig_getgid() : 0;
-#endif
 }
-
-#ifdef CORTEX_HOST_TEST
-#define CORTEX_NSS_SYM(name) hook_##name
-#define CORTEX_SHADOW_SYM(name) hook_##name
-static int g_test_orig_nss_r_ret = 0;
-static int g_test_orig_nss_r_found = 0;
-
-int hook_link(const char *oldpath, const char *newpath) {
-    int ret = link(oldpath, newpath);
-    if (ret != 0 && (errno == EXDEV || errno == EPERM || errno == EACCES || errno == ENOTSUP || errno == ENOSYS)) {
-        ret = cortex_emulate_hardlink(oldpath, newpath);
-    }
-    return ret;
-}
-
-int hook_linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
-    int ret = linkat(olddirfd, oldpath, newdirfd, newpath, flags);
-    if (ret != 0 && (errno == EXDEV || errno == EPERM || errno == EACCES || errno == ENOTSUP || errno == ENOSYS)) {
-        ret = cortex_emulate_hardlinkat(olddirfd, oldpath, newdirfd, newpath);
-    }
-    return ret;
-}
-
-int hook_stat(const char *path, struct stat *st) {
-    int ret = stat(path, st);
-    if (ret == 0) apply_stat_emulation(st);
-    return ret;
-}
-
-int hook_unlink(const char *path) {
-    dev_t hl_dev = 0;
-    ino_t hl_ino = 0;
-    int hardlinked = lookup_emulated_hardlink_at(AT_FDCWD, path, &hl_dev, &hl_ino);
-    int ret = unlink(path);
-    if (ret == 0 && hardlinked) unregister_emulated_hardlink(hl_dev, hl_ino);
-    return ret;
-}
-#else
-#define CORTEX_NSS_SYM(name) name
-#define CORTEX_SHADOW_SYM(name) name
-#endif
 
 // Hook lckpwdf and ulckpwdf (shadow password database locking)
 // In glibc, lckpwdf() attempts to open /etc/.pwd.lock directly using internal syscalls
@@ -216,8 +163,7 @@ int hook_unlink(const char *path) {
 static int g_pwd_lock_fd = -1;
 static pthread_mutex_t g_pwd_lock_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-int CORTEX_SHADOW_SYM(lckpwdf)(void) {
-#ifndef CORTEX_HOST_TEST
+int lckpwdf(void) {
     init_cortex_hook();
     pthread_mutex_lock(&g_pwd_lock_mutex);
     if (g_pwd_lock_fd != -1) {
@@ -242,19 +188,16 @@ int CORTEX_SHADOW_SYM(lckpwdf)(void) {
         g_pwd_lock_fd = -2; // In-memory lock held
     }
     pthread_mutex_unlock(&g_pwd_lock_mutex);
-#endif
     return 0;
 }
 
-int CORTEX_SHADOW_SYM(ulckpwdf)(void) {
-#ifndef CORTEX_HOST_TEST
+int ulckpwdf(void) {
     pthread_mutex_lock(&g_pwd_lock_mutex);
     if (g_pwd_lock_fd >= 0) {
         close(g_pwd_lock_fd);
     }
     g_pwd_lock_fd = -1;
     pthread_mutex_unlock(&g_pwd_lock_mutex);
-#endif
     return 0;
 }
 
@@ -273,7 +216,6 @@ static int cortex_lookup_group(const char *search_name, gid_t search_gid, int by
     char found_members[256] = {0};
 
     // 1. Try reading /etc/group from Cortex rootfs
-#ifndef CORTEX_HOST_TEST
     char path_buf[PATH_MAX];
     const char *grp_path = rewrite_path("/etc/group", path_buf, sizeof(path_buf));
     static int (*orig_open)(const char *, int, ...) = NULL;
@@ -330,7 +272,6 @@ static int cortex_lookup_group(const char *search_name, gid_t search_gid, int by
             }
         }
     }
-#endif
 
     // 2. Fallbacks for well-known groups if absent from file
     if (!found) {
@@ -470,7 +411,6 @@ static int cortex_lookup_passwd(const char *search_name, uid_t search_uid, int b
     char found_shell[64] = {0};
 
     // 1. Try reading /etc/passwd from Cortex rootfs
-#ifndef CORTEX_HOST_TEST
     char path_buf[PATH_MAX];
     const char *pwd_path = rewrite_path("/etc/passwd", path_buf, sizeof(path_buf));
     static int (*orig_open)(const char *, int, ...) = NULL;
@@ -539,7 +479,6 @@ static int cortex_lookup_passwd(const char *search_name, uid_t search_uid, int b
             }
         }
     }
-#endif
 
     // 2. Fallbacks for well-known users if absent from file
     if (!found) {
@@ -661,7 +600,6 @@ static int cortex_lookup_passwd(const char *search_name, uid_t search_uid, int b
     return 0;
 }
 
-#ifndef CORTEX_HOST_TEST
 // The shadow database (/etc/shadow) of the rootfs. libc reads the real /etc/shadow of the machine,
 // which Android does not have: pam_unix's account check for root found no entry and answered
 // "Authentication failure", so chfn, chsh and `adduser --gecos` (the installation of PostgreSQL)
@@ -754,48 +692,38 @@ struct spwd *getspnam(const char *name) {
     }
     return found;
 }
-#endif /* !CORTEX_HOST_TEST */
 
 static struct group s_grp_storage;
 static char s_grp_buf[2048];
 static struct passwd s_pwd_storage;
 static char s_pwd_buf[2048];
 
-struct group *CORTEX_NSS_SYM(getgrgid)(gid_t gid) {
-#ifndef CORTEX_HOST_TEST
+struct group *getgrgid(gid_t gid) {
     static struct group *(*orig_getgrgid)(gid_t) = NULL;
     if (!orig_getgrgid) orig_getgrgid = (struct group *(*)(gid_t))dlsym(RTLD_NEXT, "getgrgid");
     struct group *res = orig_getgrgid ? orig_getgrgid(gid) : NULL;
     if (res) return res;
-#endif
 
     int err = cortex_lookup_group(NULL, gid, 0, &s_grp_storage, s_grp_buf, sizeof(s_grp_buf));
     if (err == 0) return &s_grp_storage;
     return NULL;
 }
 
-struct group *CORTEX_NSS_SYM(getgrnam)(const char *name) {
-#ifndef CORTEX_HOST_TEST
+struct group *getgrnam(const char *name) {
     static struct group *(*orig_getgrnam)(const char *) = NULL;
     if (!orig_getgrnam) orig_getgrnam = (struct group *(*)(const char *))dlsym(RTLD_NEXT, "getgrnam");
     struct group *res = orig_getgrnam ? orig_getgrnam(name) : NULL;
     if (res) return res;
-#endif
 
     int err = cortex_lookup_group(name, 0, 1, &s_grp_storage, s_grp_buf, sizeof(s_grp_buf));
     if (err == 0) return &s_grp_storage;
     return NULL;
 }
 
-int CORTEX_NSS_SYM(getgrgid_r)(gid_t gid, struct group *grp, char *buf, size_t buflen, struct group **result) {
-#ifndef CORTEX_HOST_TEST
+int getgrgid_r(gid_t gid, struct group *grp, char *buf, size_t buflen, struct group **result) {
     static int (*orig_getgrgid_r)(gid_t, struct group *, char *, size_t, struct group **) = NULL;
     if (!orig_getgrgid_r) orig_getgrgid_r = (int (*)(gid_t, struct group *, char *, size_t, struct group **))dlsym(RTLD_NEXT, "getgrgid_r");
     int ret = orig_getgrgid_r ? orig_getgrgid_r(gid, grp, buf, buflen, result) : ENOENT;
-#else
-    int ret = g_test_orig_nss_r_ret;
-    if (result) *result = (ret == 0 && g_test_orig_nss_r_found) ? grp : NULL;
-#endif
     if (ret == 0 && result && *result != NULL) return 0;
     if (ret != 0 && ret != ENOENT) {
         if (result) *result = NULL;
@@ -811,15 +739,10 @@ int CORTEX_NSS_SYM(getgrgid_r)(gid_t gid, struct group *grp, char *buf, size_t b
     return (err == ERANGE) ? ERANGE : 0;
 }
 
-int CORTEX_NSS_SYM(getgrnam_r)(const char *name, struct group *grp, char *buf, size_t buflen, struct group **result) {
-#ifndef CORTEX_HOST_TEST
+int getgrnam_r(const char *name, struct group *grp, char *buf, size_t buflen, struct group **result) {
     static int (*orig_getgrnam_r)(const char *, struct group *, char *, size_t, struct group **) = NULL;
     if (!orig_getgrnam_r) orig_getgrnam_r = (int (*)(const char *, struct group *, char *, size_t, struct group **))dlsym(RTLD_NEXT, "getgrnam_r");
     int ret = orig_getgrnam_r ? orig_getgrnam_r(name, grp, buf, buflen, result) : ENOENT;
-#else
-    int ret = g_test_orig_nss_r_ret;
-    if (result) *result = (ret == 0 && g_test_orig_nss_r_found) ? grp : NULL;
-#endif
     if (ret == 0 && result && *result != NULL) return 0;
     if (ret != 0 && ret != ENOENT) {
         if (result) *result = NULL;
@@ -847,41 +770,32 @@ static struct passwd *present_privsep_user_as_root(struct passwd *pwd) {
     return pwd;
 }
 
-struct passwd *CORTEX_NSS_SYM(getpwuid)(uid_t uid) {
-#ifndef CORTEX_HOST_TEST
+struct passwd *getpwuid(uid_t uid) {
     static struct passwd *(*orig_getpwuid)(uid_t) = NULL;
     if (!orig_getpwuid) orig_getpwuid = (struct passwd *(*)(uid_t))dlsym(RTLD_NEXT, "getpwuid");
     struct passwd *res = orig_getpwuid ? orig_getpwuid(uid) : NULL;
     if (res) return res;
-#endif
 
     int err = cortex_lookup_passwd(NULL, uid, 0, &s_pwd_storage, s_pwd_buf, sizeof(s_pwd_buf));
     if (err == 0) return &s_pwd_storage;
     return NULL;
 }
 
-struct passwd *CORTEX_NSS_SYM(getpwnam)(const char *name) {
-#ifndef CORTEX_HOST_TEST
+struct passwd *getpwnam(const char *name) {
     static struct passwd *(*orig_getpwnam)(const char *) = NULL;
     if (!orig_getpwnam) orig_getpwnam = (struct passwd *(*)(const char *))dlsym(RTLD_NEXT, "getpwnam");
     struct passwd *res = orig_getpwnam ? orig_getpwnam(name) : NULL;
     if (res) return present_privsep_user_as_root(res);
-#endif
 
     int err = cortex_lookup_passwd(name, 0, 1, &s_pwd_storage, s_pwd_buf, sizeof(s_pwd_buf));
     if (err == 0) return present_privsep_user_as_root(&s_pwd_storage);
     return NULL;
 }
 
-int CORTEX_NSS_SYM(getpwuid_r)(uid_t uid, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result) {
-#ifndef CORTEX_HOST_TEST
+int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result) {
     static int (*orig_getpwuid_r)(uid_t, struct passwd *, char *, size_t, struct passwd **) = NULL;
     if (!orig_getpwuid_r) orig_getpwuid_r = (int (*)(uid_t, struct passwd *, char *, size_t, struct passwd **))dlsym(RTLD_NEXT, "getpwuid_r");
     int ret = orig_getpwuid_r ? orig_getpwuid_r(uid, pwd, buf, buflen, result) : ENOENT;
-#else
-    int ret = g_test_orig_nss_r_ret;
-    if (result) *result = (ret == 0 && g_test_orig_nss_r_found) ? pwd : NULL;
-#endif
     if (ret == 0 && result && *result != NULL) return 0;
     if (ret != 0 && ret != ENOENT) {
         if (result) *result = NULL;
@@ -897,15 +811,10 @@ int CORTEX_NSS_SYM(getpwuid_r)(uid_t uid, struct passwd *pwd, char *buf, size_t 
     return (err == ERANGE) ? ERANGE : 0;
 }
 
-int CORTEX_NSS_SYM(getpwnam_r)(const char *name, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result) {
-#ifndef CORTEX_HOST_TEST
+int getpwnam_r(const char *name, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result) {
     static int (*orig_getpwnam_r)(const char *, struct passwd *, char *, size_t, struct passwd **) = NULL;
     if (!orig_getpwnam_r) orig_getpwnam_r = (int (*)(const char *, struct passwd *, char *, size_t, struct passwd **))dlsym(RTLD_NEXT, "getpwnam_r");
     int ret = orig_getpwnam_r ? orig_getpwnam_r(name, pwd, buf, buflen, result) : ENOENT;
-#else
-    int ret = g_test_orig_nss_r_ret;
-    if (result) *result = (ret == 0 && g_test_orig_nss_r_found) ? pwd : NULL;
-#endif
     if (ret == 0 && result && *result != NULL) {
         present_privsep_user_as_root(*result);
         return 0;
@@ -925,8 +834,7 @@ int CORTEX_NSS_SYM(getpwnam_r)(const char *name, struct passwd *pwd, char *buf, 
     return (err == ERANGE) ? ERANGE : 0;
 }
 
-#ifndef CORTEX_HOST_TEST
-// getusershell(): glibc reads /etc/shells from inside itself, and Android has none, so it gave its
+// getusershell(): the C library reads /etc/shells from inside itself, and Android has none, so it gave its
 // built-in two (/bin/sh, /bin/csh): chsh called every shell invalid (/bin/bash too) and refused it to
 // a user. The list comes from Cortex's /etc/shells instead, as glibc reads it: one path per line,
 // '#' and blank lines skipped; glibc's two when the file is missing.
@@ -1004,4 +912,3 @@ void endusershell(void) {
     cx_free_shells();
     pthread_mutex_unlock(&g_shells_mutex);
 }
-#endif /* !CORTEX_HOST_TEST */

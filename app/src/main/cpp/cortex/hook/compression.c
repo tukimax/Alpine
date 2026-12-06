@@ -3,8 +3,6 @@
 //
 // xz and zstd limited to one thread (threads of forked dpkg-deb children fail on Android).
 
-#ifndef CORTEX_HOST_TEST
-
 // Hook lzma multi-threaded routines to enforce single-threaded execution
 // This prevents clone/pthread_create failures in forked dpkg-deb child processes on Android
 typedef struct {
@@ -110,5 +108,3 @@ int ZSTD_CCtx_setParameter(void *cctx, int param, int value) {
     }
     return orig_param ? orig_param(cctx, param, value) : -1;
 }
-
-#endif /* !CORTEX_HOST_TEST */

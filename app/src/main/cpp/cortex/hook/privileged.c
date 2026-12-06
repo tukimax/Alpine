@@ -39,8 +39,6 @@ static int for_each_range_without(unsigned int first, unsigned int last, const i
     return from <= last ? fn(from, last, arg) : 0;
 }
 
-#ifndef CORTEX_HOST_TEST
-
 // ndk_translation's file is "/memfd:child"; any memory file counts in a process whose executable is
 // a translator's runner (houdini). ndk_translation shows a program its own path as /proc/self/exe,
 // so the name is what tells there.
@@ -883,5 +881,3 @@ int uname(struct utsname *buf) {
     }
     return ret;
 }
-
-#endif /* !CORTEX_HOST_TEST */

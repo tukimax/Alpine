@@ -9,8 +9,6 @@
 // that has the memfd (forked before or after its first lock) and every descriptor of it reach the
 // same file and still exclude each other. As with a real file, closing the memfd gives its locks up.
 
-#ifndef CORTEX_HOST_TEST
-
 #define MEMFD_LOCK_SLOTS 32
 #define MEMFD_LOCK_DIR "/tmp/.cortex-memfd-locks"
 
@@ -240,5 +238,3 @@ int flock(int fd, int operation) {
     }
     return ret;
 }
-
-#endif /* !CORTEX_HOST_TEST */

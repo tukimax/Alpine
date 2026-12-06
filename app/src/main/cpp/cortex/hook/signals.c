@@ -4,8 +4,6 @@
 // The SIGSYS handler for system calls Android's seccomp filter blocks, and the signal hooks that
 // keep programs from replacing or blocking it.
 
-#ifndef CORTEX_HOST_TEST
-
 #ifndef SYS_SECCOMP
 #define SYS_SECCOMP 1
 #endif
@@ -292,29 +290,6 @@ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
     return real_sig(signum, act, oldact);
 }
 
-int rt_sigaction(int signum, const struct sigaction *act, struct sigaction *oldact, size_t sigsetsize) {
-    static int (*orig_rt_sigaction)(int, const struct sigaction *, struct sigaction *, size_t) = NULL;
-    if (!orig_rt_sigaction) orig_rt_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *, size_t))dlsym(RTLD_NEXT, "rt_sigaction");
-
-    if (signum == SIGSYS || (signum == SIGTRAP && trap_mode_active())) {
-        void *ours = signum == SIGSYS ? (void *)cortex_sigsys_handler : (void *)cortex_sigtrap_handler;
-        if (act && act->sa_sigaction == ours) {
-            return orig_rt_sigaction ? orig_rt_sigaction(signum, act, oldact, sigsetsize) : 0;
-        }
-        if (oldact) {
-            memset(oldact, 0, sizeof(*oldact));
-            oldact->sa_sigaction = ours;
-            oldact->sa_flags = SA_SIGINFO | SA_RESTART;
-        }
-        return 0;
-    }
-    return orig_rt_sigaction ? orig_rt_sigaction(signum, act, oldact, sigsetsize) : -1;
-}
-
-int __libc_sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
-    return sigaction(signum, act, oldact);
-}
-
 typedef void (*sighandler_t)(int);
 sighandler_t signal(int signum, sighandler_t handler) {
     static sighandler_t (*orig_signal)(int, sighandler_t) = NULL;
@@ -351,18 +326,3 @@ int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {
     }
     return orig_pthread_sigmask ? orig_pthread_sigmask(how, set, oldset) : 0;
 }
-
-int rt_sigprocmask(int how, const sigset_t *set, sigset_t *oldset, size_t sigsetsize) {
-    static int (*orig_rt_sigprocmask)(int, const sigset_t *, sigset_t *, size_t) = NULL;
-    if (!orig_rt_sigprocmask) orig_rt_sigprocmask = (int (*)(int, const sigset_t *, sigset_t *, size_t))dlsym(RTLD_NEXT, "rt_sigprocmask");
-    if (set && (how == SIG_BLOCK || how == SIG_SETMASK)) {
-        sigset_t mod_set;
-        memcpy(&mod_set, set, sizeof(mod_set));
-        sigdelset(&mod_set, SIGSYS);
-        if (trap_mode_active()) sigdelset(&mod_set, SIGTRAP);
-        return orig_rt_sigprocmask ? orig_rt_sigprocmask(how, &mod_set, oldset, sigsetsize) : 0;
-    }
-    return orig_rt_sigprocmask ? orig_rt_sigprocmask(how, set, oldset, sigsetsize) : 0;
-}
-
-#endif /* !CORTEX_HOST_TEST */

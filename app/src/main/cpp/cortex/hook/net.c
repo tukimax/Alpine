@@ -10,7 +10,7 @@
 #endif
 
 // ---- DNS packets and servers -------------------------------------------------------------
-// Pure functions (no syscalls apart from if_nametoindex), so tests/native can check them directly.
+// Pure functions (no syscalls apart from if_nametoindex).
 
 #define CORTEX_DNS_TYPE_A 1
 #define CORTEX_DNS_TYPE_AAAA 28
@@ -202,8 +202,6 @@ static int is_chosen_port_fd(int fd) {
     if (fd < 0 || fd >= CORTEX_CHOSEN_PORT_FDS) return 0;
     return (__atomic_load_n(&g_chosen_port_fds[fd >> 3], __ATOMIC_RELAXED) >> (fd & 7)) & 1;
 }
-
-#ifndef CORTEX_HOST_TEST
 
 // DNS resolution hooking and localhost DNS redirect
 #define DNS_REDIRECT_MAX 64
@@ -1499,5 +1497,3 @@ int gethostbyname_r(const char *name, struct hostent *ret, char *buf, size_t buf
     }
     return rc;
 }
-
-#endif /* !CORTEX_HOST_TEST */

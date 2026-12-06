@@ -52,20 +52,16 @@ typedef struct {
 // The file and the mapping, in whole 64 KB: a size that is a multiple of every page size
 #define CORTEX_HL_MAP_SIZE ((sizeof(cortex_hl_table_t) + 0xffff) & ~(size_t)0xffff)
 
-static cortex_hl_table_t *g_hl_table = NULL; // set once, then never changed (until a test resets it)
+static cortex_hl_table_t *g_hl_table = NULL; // set once, then never changed
 static int g_hl_shared = 0;                  // mapped from the rootfs' file
 static long g_hl_next_try = 0;               // when to look for the file again (monotonic seconds)
 static pthread_mutex_t g_hardlinks_lock = PTHREAD_MUTEX_INITIALIZER;
 
-#ifndef CORTEX_HOST_TEST
 static void init_cortex_hook(void);
-#endif
 
 static size_t hl_table_path(char *buf, size_t size) {
-#ifndef CORTEX_HOST_TEST
     // The rootfs is known once a path was rewritten; "ln a b" or "stat a" name only relative ones
     init_cortex_hook();
-#endif
     if (g_cortex_root_len == 0) return 0;
     size_t n = cortex_append(buf, size, 0, g_cortex_root, g_cortex_root_len);
     static const char rel[] = "/var/lib/cortex/hardlinks";
@@ -423,15 +419,11 @@ static void apply_emulated_hardlink(struct stat *st) {
 // The app's own user and group, which the hook presents as root: getuid() and getpwuid() say so,
 // and stat() does as well, so that a program that compares a file's owner with getuid() sees the
 // files it made as its own (git's "dubious ownership", sshd's /run/sshd, tmux's socket directory,
-// ssh's ~/.ssh/config). -1 until known; a test sets them.
+// ssh's ~/.ssh/config). -1 until known.
 static uid_t g_app_uid = (uid_t)-1;
 static gid_t g_app_gid = (gid_t)-1;
 
 static void load_app_ids(void) {
-#ifdef CORTEX_HOST_TEST
-    uid_t uid = getuid();
-    gid_t gid = getgid();
-#else
     // The real ones (getuid() and syscall() are the hook's own, which answer 0)
     static uid_t (*orig_getuid)(void) = NULL;
     static gid_t (*orig_getgid)(void) = NULL;
@@ -440,21 +432,12 @@ static void load_app_ids(void) {
     if (!orig_getuid || !orig_getgid) return;
     uid_t uid = orig_getuid();
     gid_t gid = orig_getgid();
-#endif
     __atomic_store_n(&g_app_gid, gid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_app_uid, uid, __ATOMIC_RELAXED);
 }
 
 // The owner a program sees (ids.c): root's for the app's files unless in /home or recorded otherwise
 static void present_owner_ex(uid_t *uid, gid_t *gid, uint64_t dev, uint64_t ino, uid_t def_uid, gid_t def_gid);
-
-static void present_owner(uid_t *uid, gid_t *gid, uint64_t dev, uint64_t ino) {
-    present_owner_ex(uid, gid, dev, ino, 0, 0);
-}
-
-__attribute__((unused)) static void present_owner_as_root(uid_t *uid, gid_t *gid) {
-    present_owner(uid, gid, 0, 0);
-}
 
 // What the stat() family returns: emulated hard links as real ones, the app's files as their
 // default owner (0:0 in system paths, 1000:1000 under /home, or the owner chown() gave them).
@@ -465,18 +448,10 @@ static void apply_stat_emulation_for(struct stat *st, int is_home) {
     present_owner_ex(&st->st_uid, &st->st_gid, dev, ino, is_home ? 1000 : 0, is_home ? 1000 : 0);
 }
 
-static void apply_stat_emulation(struct stat *st) {
-    apply_stat_emulation_for(st, 0);
-}
-
 static int real_fstatat(int dirfd, const char *path, struct stat *st, int flags) {
-#ifdef CORTEX_HOST_TEST
-    return fstatat(dirfd, path, st, flags);
-#else
     static int (*orig_fstatat)(int, const char *, struct stat *, int) = NULL;
     if (!orig_fstatat) orig_fstatat = (int (*)(int, const char *, struct stat *, int))cortex_next((void *)fstatat, "fstatat");
     return orig_fstatat ? orig_fstatat(dirfd, path, st, flags) : fstatat(dirfd, path, st, flags);
-#endif
 }
 
 // Before a name is removed or replaced (unlink, rename over it): whether it is an emulated hard
@@ -502,11 +477,6 @@ static int cortex_emulate_hardlinkat(int olddirfd, const char *rold, int newdirf
         return -1;
     }
     struct stat st;
-#ifdef CORTEX_HOST_TEST
-    if (fstatat(olddirfd, rold, &st, 0) != 0) {
-        return -1;
-    }
-#else
     static int (*orig_fstatat)(int, const char *, struct stat *, int) = NULL;
     if (!orig_fstatat) orig_fstatat = (int (*)(int, const char *, struct stat *, int))cortex_next((void *)fstatat, "fstatat");
     if (orig_fstatat) {
@@ -514,14 +484,12 @@ static int cortex_emulate_hardlinkat(int olddirfd, const char *rold, int newdirf
     } else {
         if (fstatat(olddirfd, rold, &st, 0) != 0) return -1;
     }
-#endif
     if (S_ISDIR(st.st_mode)) {
         errno = EPERM;
         return -1;
     }
 
     // Clean up stale dangling symlink or stale dead-process lock file at rnew
-#ifndef CORTEX_HOST_TEST
     struct stat lst;
     int have_lst = 0;
     if (orig_fstatat) {
@@ -553,13 +521,7 @@ static int cortex_emulate_hardlinkat(int olddirfd, const char *rold, int newdirf
             }
         }
     }
-#endif
 
-#ifdef CORTEX_HOST_TEST
-    int fd_new = openat(newdirfd, rnew, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, st.st_mode & 0777);
-    if (fd_new < 0) return -1;
-    int fd_old = openat(olddirfd, rold, O_RDONLY | O_CLOEXEC);
-#else
     static int (*orig_openat)(int, const char *, int, ...) = NULL;
     if (!orig_openat) orig_openat = (int (*)(int, const char *, int, ...))cortex_next((void *)openat, "openat");
     int fd_new = orig_openat ? orig_openat(newdirfd, rnew, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, st.st_mode & 0777)
@@ -567,7 +529,6 @@ static int cortex_emulate_hardlinkat(int olddirfd, const char *rold, int newdirf
     if (fd_new < 0) return -1;
     int fd_old = orig_openat ? orig_openat(olddirfd, rold, O_RDONLY | O_CLOEXEC)
                              : openat(olddirfd, rold, O_RDONLY | O_CLOEXEC);
-#endif
     if (fd_old < 0) {
         int err = errno;
         close(fd_new);
@@ -610,14 +571,10 @@ static int cortex_emulate_hardlinkat(int olddirfd, const char *rold, int newdirf
     futimens(fd_new, times);
     struct stat st_new;
     memset(&st_new, 0, sizeof(st_new));
-#ifndef CORTEX_HOST_TEST
     static int (*orig_fstat)(int, struct stat *) = NULL;
     if (!orig_fstat) orig_fstat = (int (*)(int, struct stat *))cortex_next((void *)fstat, "fstat");
     if (orig_fstat) orig_fstat(fd_new, &st_new);
     else fstat(fd_new, &st_new);
-#else
-    fstat(fd_new, &st_new);
-#endif
 
     close(fd_old);
     close(fd_new);

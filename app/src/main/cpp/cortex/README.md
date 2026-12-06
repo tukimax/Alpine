@@ -18,7 +18,27 @@ has small portability changes:
   without exporting it.
 - `recvmmsg()` follows musl's `unsigned int flags` prototype.
 - The freestanding gosys blob is built by `tools/build-gosys-musl.sh` and
-  included, so static Go 1.19+ programs get path mapping.
+  included, so static Go 1.19+ and static C/C++/Rust programs get path mapping.
+
+The parts of upstream that only serve a Debian/Ubuntu rootfs are not kept:
+
+- the environment defaults of its package tools (`DPKG_DEB_THREADS_MAX`,
+  `DEBIAN_FRONTEND`, `DEBCONF_*`, `XZ_OPT`, `XZ_DEFAULTS`) and the glibc-only
+  `GLIBC_TUNABLES` and `LOCPATH`;
+- the stubs for Debian's package-maintenance helpers (`policy-rc.d`,
+  `start-stop-daemon`, `ldconfig`/`ldconfig.real`, and the `mountpoint` special
+  case: Alpine's own `ldconfig` is a no-op script already). The `systemd-*`,
+  `mandb`, `update-*-database` and `install-info` stubs stay: they are about
+  what Android forbids, not about the distribution;
+- the `/etc/ld.so.conf` and `ld.so.cache` handling, which musl has no use for;
+- the multiarch and `systemd` library directories (`k_rootfs_lib_dirs` is
+  `/lib`, `/usr/lib`, `/usr/local/lib`);
+- the `/etc/alternatives` normalization of `readlink()`;
+- `rt_sigaction()`, `__libc_sigaction()` and `rt_sigprocmask()`, which musl
+  does not export, so nothing built against it can reach them.
+
+Upstream's host-test build of the hook (`CORTEX_HOST_TEST`) is not kept either:
+the hook is exercised in the app.
 
 The shared object is **not** committed. `tools/build-cortex-musl.sh` builds it
 on GitHub Actions with a pinned aarch64 musl cross toolchain, and CI places it
@@ -26,7 +46,8 @@ at `app/src/main/assets/cortex/libcortex-hook-musl-arm64.so` before Gradle.
 `cortex-exec.c` is built into `app/src/main/jniLibs/arm64-v8a/libcortex-exec.so`
 by the same script.
 
-Limitations: arm64 only; static Go 1.19+ is path-mapped through gosys, while
-static C/C++/Rust only gets the seccomp patch. Android's kernel/seccomp rules
-still apply. There is no proot fallback: a build without these artifacts
-refuses to start a session with a clear error.
+Limitations: arm64 only. Static Go 1.19+ and static C/C++/Rust programs are
+path-mapped through gosys (see "Limitations" in `docs/CORTEX-MUSL.md` for what
+that does not cover). Android's kernel/seccomp rules still apply. There is no
+proot fallback: a build without these artifacts refuses to start a session
+with a clear error.

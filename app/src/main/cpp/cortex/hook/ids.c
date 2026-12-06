@@ -3,7 +3,7 @@
 //
 // Who a program is, and who owns a file, as the programs see it.
 //
-// The kernel knows one user, the app's. The programs see users of Ubuntu's own: every process
+// The kernel knows one user, the app's. The programs see users of the rootfs' own: every process
 // starts as root, and one that changes its ids (su, runuser, a server that drops to its user)
 // becomes that user for itself and for what it starts. Its ids are kept here and handed to every
 // program it starts in CORTEX_IDS, which the exec code writes from the ids of the process that
@@ -110,11 +110,6 @@ static int ids_are_root(const cortex_ids_t *ids) {
            (ids->ngroups == 0 || (ids->ngroups == 1 && ids->groups[0] == 0));
 }
 
-#ifdef CORTEX_HOST_TEST
-static char *cortex_libc_getenv(const char *name) {
-    return getenv(name);
-}
-#else
 // Programs such as GNU bash export their own getenv()/setenv() symbols in the main executable.
 // Calling bash's setenv() from an LD_PRELOAD constructor before main() prematurely creates
 // bash's shell_variables table, causing subsequent bash getenv() calls to stop scanning environ
@@ -131,7 +126,6 @@ static int cortex_libc_setenv(const char *name, const char *value, int overwrite
     if (!orig_setenv) orig_setenv = (int (*)(const char *, const char *, int))dlsym(RTLD_NEXT, "setenv");
     return orig_setenv ? orig_setenv(name, value, overwrite) : setenv(name, value, overwrite);
 }
-#endif
 
 // Read once, before the program runs (the constructor) or at the first question
 static void ids_load(void) {
@@ -298,14 +292,10 @@ static cortex_ow_table_t *g_ow_table = NULL;
 static long g_ow_next_try = 0;
 static pthread_mutex_t g_ow_lock = PTHREAD_MUTEX_INITIALIZER;
 
-#ifndef CORTEX_HOST_TEST
 static void init_cortex_hook(void);
-#endif
 
 static size_t ow_table_path(char *buf, size_t size) {
-#ifndef CORTEX_HOST_TEST
     init_cortex_hook();
-#endif
     if (g_cortex_root_len == 0) return 0;
     static const char rel[] = "/var/lib/cortex/owners";
     if (g_cortex_root_len + sizeof(rel) > size) return 0;
@@ -341,7 +331,7 @@ static cortex_ow_table_t *ow_table(int create) {
         char path[PATH_MAX];
         if (ow_table_path(path, sizeof(path))) {
             if (create) {
-                // Its directory: var/lib/cortex exists in every rootfs, but a test's may not
+                // Its directory: var/lib/cortex does not exist until a table is first written
                 char dir[PATH_MAX];
                 size_t n = strlen(path);
                 memcpy(dir, path, n + 1);
@@ -580,15 +570,11 @@ static int cwd_is_home(void) {
     if (v >= 0) return v;
     char cwd[PATH_MAX];
     int in_home = 0;
-#ifdef CORTEX_HOST_TEST
-    if (getcwd(cwd, sizeof(cwd)) != NULL) in_home = is_in_cortex_home(cwd);
-#else
     ssize_t n = (ssize_t)syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/cwd", cwd, sizeof(cwd) - 1);
     if (n > 0) {
         cwd[n] = '\0';
         in_home = is_in_cortex_home(cwd);
     }
-#endif
     __atomic_store_n(&g_cwd_in_home, in_home, __ATOMIC_RELAXED);
     return in_home;
 }
@@ -616,14 +602,10 @@ static int path_is_home_at(int dirfd, const char *path) {
 }
 
 static int ow_real_fstatat(int dirfd, const char *path, struct stat *st, int flags) {
-#ifdef CORTEX_HOST_TEST
-    return fstatat(dirfd, path, st, flags);
-#else
-    // glibc's: this library's fstatat() presents what this code records
+    // libc's: this library's fstatat() presents what this code records
     static int (*orig_fstatat)(int, const char *, struct stat *, int) = NULL;
     if (!orig_fstatat) orig_fstatat = (int (*)(int, const char *, struct stat *, int))cortex_next((void *)fstatat, "fstatat");
     return orig_fstatat ? orig_fstatat(dirfd, path, st, flags) : -1;
-#endif
 }
 
 static int ow_real_fstat(int fd, struct stat *st) {

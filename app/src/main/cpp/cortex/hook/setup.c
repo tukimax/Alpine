@@ -17,8 +17,6 @@ static void cortex_fork_child(void) {
     memset(&g_hardlinks_lock, 0, sizeof(g_hardlinks_lock));
 }
 
-#ifndef CORTEX_HOST_TEST
-
 static char g_real_exe[PATH_MAX] = {0};
 static int g_initialized = 0;
 
@@ -308,5 +306,3 @@ static void unlink_mapped_unix_socket(const char *target) {
         if (orig_unlink) orig_unlink(short_path);
     }
 }
-
-#endif /* !CORTEX_HOST_TEST */

@@ -51,7 +51,7 @@
 #define RENAME_EXCHANGE (1 << 1)
 #endif
 
-// The code that is added to static Go programs (gosys/gosys.c), built by scripts/build-gosys.sh. A
+// The code that is added to static Go programs (gosys/gosys.c), built by tools/build-gosys-musl.sh. A
 // build without it works as before, only without Go support. It is AArch64 code: the 32-bit hook
 // has none (a 32-bit phone cannot run 64-bit programs).
 #if defined(__has_include) && defined(__LP64__)

@@ -4,8 +4,6 @@
 // Other file operations: access, chmod, unlink, mkdir, rename, readlink, extended attributes,
 // links, times, truncate, statfs, the working directory, realpath and scandir.
 
-#ifndef CORTEX_HOST_TEST
-
 // Hook faccessat
 int faccessat(int dirfd, const char *pathname, int mode, int flags) {
     init_cortex_hook();
@@ -362,7 +360,7 @@ ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
         const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
         if (retry) ret = orig_readlink(retry, into, into_size);
     }
-    ret = postprocess_readlink(pathname, into, ret, into_size);
+    ret = postprocess_readlink(pathname, into, ret);
     return into == buf ? ret : readlink_into(buf, bufsiz, full, ret);
 }
 
@@ -390,11 +388,12 @@ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
         const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
         if (retry) ret = orig_readlinkat(dirfd, retry, into, into_size);
     }
-    ret = postprocess_readlink(pathname, into, ret, into_size);
+    ret = postprocess_readlink(pathname, into, ret);
     return into == buf ? ret : readlink_into(buf, bufsiz, full, ret);
 }
 
-// Fortified readlink variants used by dpkg / update-alternatives
+// Fortified readlink variants: what the fortify headers of the C library redirect readlink() and
+// readlinkat() to in programs built with _FORTIFY_SOURCE
 ssize_t __readlink_chk(const char *pathname, char *buf, size_t bufsiz, size_t buflen) {
     return readlink(pathname, buf, bufsiz);
 }
@@ -783,5 +782,3 @@ __asm__(
     ".globl tmpfile64\n"   ".set tmpfile64, tmpfile\n"
 );
 #endif
-
-#endif /* !CORTEX_HOST_TEST */
