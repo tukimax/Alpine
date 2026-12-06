@@ -30,6 +30,14 @@ toolchain's `NEEDED: libc.so` to Alpine's `libc.musl-aarch64.so.1`.
 with the same compiler; the hook includes it, so Go programs get path mapping.
 The blob header is generated and not committed.
 
+Before anything is built, `tools/build-cortex-musl.sh` checks that the names
+spelled in more than one place of the app agree, and stops when they do not:
+Android's top-level names (`HOST_DIRS` in `CortexInstaller.kt`,
+`is_android_host_path()` in `hook/paths.c`, `is_host_path()` in `gosys.c`),
+the rootfs' library directories (`k_rootfs_lib_dirs` and the launch script's
+`LD_LIBRARY_PATH`), and where the hook is installed in the rootfs. A list it
+cannot find counts as a difference.
+
 Local build on an aarch64 Alpine host (no qemu needed — the runner and the
 rootfs programs execute natively):
 

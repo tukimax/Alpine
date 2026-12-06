@@ -35,7 +35,12 @@ The parts of upstream that only serve a Debian/Ubuntu rootfs are not kept:
   `/lib`, `/usr/lib`, `/usr/local/lib`);
 - the `/etc/alternatives` normalization of `readlink()`;
 - `rt_sigaction()`, `__libc_sigaction()` and `rt_sigprocmask()`, which musl
-  does not export, so nothing built against it can reach them.
+  does not export, so nothing built against it can reach them;
+- `/su` and `/sbin/su` as paths of Android's own, which upstream leaves to a
+  rooted device's `su`. The app is for unrooted ones, so the rule is the one
+  list of Android's top-level names: `is_android_host_path()` here,
+  `is_host_path()` in gosys, and `HOST_DIRS` in the app, which
+  `tools/build-cortex-musl.sh` checks against each other before every build.
 
 Upstream's host-test build of the hook (`CORTEX_HOST_TEST`) is not kept either:
 the hook is exercised in the app.

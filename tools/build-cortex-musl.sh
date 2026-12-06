@@ -6,10 +6,66 @@
 #
 # CI downloads a pinned Bootlin aarch64 musl toolchain. For a local check with
 # an aarch64 musl host, set CORTEX_CC (for example CORTEX_CC=gcc on Alpine).
+#
+# Before anything is built, check_in_sync() below compares the names that are
+# spelled in more than one place of the app.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+
+# Names that are spelled in more than one place of the app have to agree, and nothing ties them
+# together at compile time. Checked here, where every build starts (the three workflows and a
+# local one), in bash alone, so that a local host needs nothing extra.
+check_in_sync() {
+    local app=$root/app/src/main
+    local kotlin hook gosys hook_libs launch_libs hook_name other f
+    # Android's own top-level names, which are never mapped into the rootfs
+    kotlin=$(sed -n '/HOST_DIRS = setOf(/,/)/p' "$app/java/com/alpine/linux/cortex/CortexInstaller.kt" | grep -oE '"[^"]+"' | tr -d '"' | sort || true)
+    hook=$(sed -n '/^static int is_android_host_path/,/^}/p' "$app/cpp/cortex/hook/paths.c" | grep -oE 'is_path_prefix\(path, "/[^"]+"' | sed -E 's/.*"\/([^"]+)"/\1/' | sort || true)
+    gosys=$(sed -n '/^static int is_host_path/,/^}/p' "$app/cpp/cortex/gosys/gosys.c" | grep -oE 'pre\(path, "/[^"]+", [0-9]+\)' | sed -E 's/.*"\/([^"]+)".*/\1/' | sort || true)
+    if [ -z "$kotlin" ] || [ "$kotlin" != "$hook" ] || [ "$kotlin" != "$gosys" ]; then
+        echo "build-cortex-musl: Android's top-level names differ, or one of the lists was not found, in:" >&2
+        echo "  CortexInstaller.kt (HOST_DIRS), hook/paths.c (is_android_host_path), gosys/gosys.c (is_host_path)" >&2
+        for other in "hook/paths.c:$hook" "gosys/gosys.c:$gosys"; do
+            # -u, so that the lines look the same with GNU diff and with BusyBox's
+            diff -u <(echo "$kotlin") <(echo "${other#*:}") | grep -E '^[+-][^+-]' |
+                sed -e "s|^-|  in Kotlin only, not in ${other%%:*}: |" -e "s|^+|  in ${other%%:*} only: |" >&2 || true
+        done
+        exit 1
+    fi
+
+    # The rootfs' library directories: the hook's list, and the LD_LIBRARY_PATH the launch script exports
+    hook_libs=$(sed -n '/k_rootfs_lib_dirs\[\] = {/,/};/p' "$app/cpp/cortex/hook/paths.c" | grep -oE '"[^"]+"' | tr -d '"' | tr '\n' ':' | sed 's/:$//' || true)
+    launch_libs=$(grep -oE 'val libPath = "[^"]*"' "$app/java/com/alpine/linux/service/SessionLauncher.kt" | sed -E 's/.*= "//; s/"$//; s/\$rootfs//g; s/^://' || true)
+    if [ -z "$hook_libs" ] || [ "$hook_libs" != "$launch_libs" ]; then
+        echo "build-cortex-musl: the rootfs' library directories differ, or one of the lists was not found:" >&2
+        echo "  hook/paths.c k_rootfs_lib_dirs: $hook_libs" >&2
+        echo "  SessionLauncher.kt libPath:     $launch_libs" >&2
+        exit 1
+    fi
+
+    # Where the hook is installed in the rootfs: CortexInstaller.kt puts it there, four files of the hook name it
+    hook_name=$(grep -oE 'HOOK_NAME = "[^"]+"' "$app/java/com/alpine/linux/cortex/CortexInstaller.kt" | sed -E 's/.*"(.*)"/\1/' || true)
+    if [ -z "$hook_name" ] || ! grep -qF 'File(rootfs, "usr/lib/$HOOK_NAME")' "$app/java/com/alpine/linux/cortex/CortexInstaller.kt"; then
+        echo "build-cortex-musl: where CortexInstaller.kt installs the hook was not found (HOOK_NAME)" >&2
+        exit 1
+    fi
+    for f in env.c exec.c go_programs.c; do
+        if ! grep -qF "/usr/lib/$hook_name" "$app/cpp/cortex/hook/$f"; then
+            echo "build-cortex-musl: hook/$f does not name the hook as /usr/lib/$hook_name, where CortexInstaller.kt installs it" >&2
+            exit 1
+        fi
+    done
+    # setup.c derives the rootfs path from the name the library was loaded from
+    if ! grep -qF "/usr/lib/${hook_name%.so}" "$app/cpp/cortex/hook/setup.c"; then
+        echo "build-cortex-musl: hook/setup.c does not look for the hook below /usr/lib/${hook_name%.so}, where CortexInstaller.kt installs it" >&2
+        exit 1
+    fi
+    echo "build-cortex-musl: the names spelled in more than one place agree"
+}
+
+check_in_sync
 
 TOOLCHAIN_NAME="aarch64--musl--stable-2026.08-1"
 TOOLCHAIN_URL="https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/${TOOLCHAIN_NAME}.tar.xz"

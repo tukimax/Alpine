@@ -41,10 +41,12 @@ object CortexInstaller {
 
     /**
      * Android mounts that must stay absolute; everything else is a guest path.
-     * Keep in sync with the hook's is_android_host_path() (paths.c): a directory
-     * listed there is left host-absolute by the hook, so its links must be too —
-     * and one that is not (such as "mnt", which the guest maps into the rootfs)
-     * must get the host-prefixed targets the hook's readlink() hides again.
+     * Keep in sync with the hook's is_android_host_path() (hook/paths.c) and
+     * is_host_path() (gosys/gosys.c): tools/build-cortex-musl.sh fails when
+     * the three lists differ. A directory listed there is left host-absolute
+     * by the hook, so its links must be too — and one that is not (such as
+     * "mnt", which the guest maps into the rootfs) must get the host-prefixed
+     * targets the hook's readlink() hides again.
      */
     private val HOST_DIRS = setOf(
         "proc", "dev", "sys", "system", "system_ext", "apex", "vendor", "odm",

@@ -469,7 +469,7 @@ static int cortex_execve(const char *filename, char *const argv[], char *const e
             return ret;
         }
     } else {
-        // Any binary outside CORTEX_ROOT is an Android host binary (e.g. /system/bin/su, /sbin/su, /data/adb/...)
+        // Any binary outside CORTEX_ROOT is an Android host binary (e.g. /system/bin/su, /data/adb/...)
         char **sys_env = clean_env_for_system(envp);
         int ret = run_execve(orig_execve, target, argv, sys_env, 0);
         int saved_errno = errno;

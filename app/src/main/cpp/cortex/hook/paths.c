@@ -120,8 +120,10 @@ static inline const char *get_rootfs_subpath(const char *target) {
     return NULL;
 }
 
-// Android's own mounts and files, which must never be redirected into the rootfs.
-// `path` starts with '/'; a prefix can only match when its second character does.
+// Android's own mounts and files, which must never be redirected into the rootfs: the same names
+// as HOST_DIRS in CortexInstaller.kt and is_host_path() in gosys/gosys.c (tools/build-cortex-musl.sh
+// checks that the three agree). `path` starts with '/'; a prefix can only match when its second
+// character does.
 static int is_android_host_path(const char *path) {
     switch (path[1]) {
     case 'a': return is_path_prefix(path, "/apex", 5);
@@ -131,8 +133,7 @@ static int is_android_host_path(const char *path) {
     case 'l': return is_path_prefix(path, "/linkerconfig", 13);
     case 'o': return is_path_prefix(path, "/odm", 4) || is_path_prefix(path, "/oem", 4);
     case 'p': return is_path_prefix(path, "/proc", 5) || is_path_prefix(path, "/product", 8);
-    case 's': return strcmp(path, "/sbin/su") == 0 || strcmp(path, "/su") == 0 ||
-                     is_path_prefix(path, "/sys", 4) || is_path_prefix(path, "/system", 7) ||
+    case 's': return is_path_prefix(path, "/sys", 4) || is_path_prefix(path, "/system", 7) ||
                      is_path_prefix(path, "/system_ext", 11) || is_path_prefix(path, "/sdcard", 7) ||
                      is_path_prefix(path, "/storage", 8);
     case 'v': return is_path_prefix(path, "/vendor", 7);

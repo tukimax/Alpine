@@ -134,7 +134,9 @@ static u64 alias_len(const struct gosys_hdr *h, const char *p, u64 lim) {
     return (n >= lim || p[n] == '/' || p[n] == '\0') ? n : 0;
 }
 
-// Android's own mounts and files, which must never be redirected into the rootfs (hook/paths.c)
+// Android's own mounts and files, which must never be redirected into the rootfs: the same names
+// as is_android_host_path() in hook/paths.c and HOST_DIRS in CortexInstaller.kt (the build script
+// checks that the three agree)
 static int is_host_path(const char *path) {
     switch (path[1]) {
     case 'a': return pre(path, "/apex", 5);
@@ -143,8 +145,7 @@ static int is_host_path(const char *path) {
     case 'l': return pre(path, "/linkerconfig", 13);
     case 'o': return pre(path, "/odm", 4) || pre(path, "/oem", 4);
     case 'p': return pre(path, "/proc", 5) || pre(path, "/product", 8);
-    case 's': return pre(path, "/sbin/su", 8) || pre(path, "/su", 3) || pre(path, "/sys", 4) ||
-                      pre(path, "/system", 7) || pre(path, "/system_ext", 11) ||
+    case 's': return pre(path, "/sys", 4) || pre(path, "/system", 7) || pre(path, "/system_ext", 11) ||
                       pre(path, "/sdcard", 7) || pre(path, "/storage", 8);
     case 'v': return pre(path, "/vendor", 7);
     default:  return 0;
