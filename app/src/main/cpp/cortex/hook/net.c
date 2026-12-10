@@ -253,6 +253,7 @@ int close(int fd) {
     clear_dns_redirect(fd);
     set_chosen_port_fd(fd, 0);
     home_fd_set(fd, 0);
+    synth_fd_forget(fd);
     return orig_close ? orig_close(fd) : -1;
 }
 
@@ -260,6 +261,7 @@ int dup(int oldfd) {
     static int (*orig_dup)(int) = NULL;
     if (!orig_dup) orig_dup = (int (*)(int))dlsym(RTLD_NEXT, "dup");
     int ret = orig_dup ? orig_dup(oldfd) : -1;
+    if (ret >= 0) synth_fd_copy(oldfd, ret);
     if (ret >= 0) home_fd_set(ret, home_fd_is(oldfd));
     return ret;
 }
@@ -273,6 +275,7 @@ int dup2(int oldfd, int newfd) {
         clear_dns_redirect(newfd);
         if (__atomic_load_n(&g_memfd_locks_used, __ATOMIC_RELAXED)) memfd_lock_closing(newfd);
         set_chosen_port_fd(newfd, is_chosen_port_fd(oldfd));
+        synth_fd_copy(oldfd, newfd); // only once newfd is that file
         home_fd_set(newfd, home_fd_is(oldfd));
     }
     return ret;
@@ -287,6 +290,7 @@ int dup3(int oldfd, int newfd, int flags) {
         clear_dns_redirect(newfd);
         if (__atomic_load_n(&g_memfd_locks_used, __ATOMIC_RELAXED)) memfd_lock_closing(newfd);
         set_chosen_port_fd(newfd, is_chosen_port_fd(oldfd));
+        synth_fd_copy(oldfd, newfd); // only once newfd is that file
         home_fd_set(newfd, home_fd_is(oldfd));
     }
     return ret;

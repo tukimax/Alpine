@@ -86,6 +86,18 @@ Before every session the rootfs links are rewritten to host-absolute targets
 3.24 rootfs contains duplicate binaries (notably `apk` and `nano`) and only the
 first copy works through the hook.
 
+`/dev/shm` is the rootfs's `tmp/shm`. The hook answers `shm_open()`,
+`sem_open()` and their kin itself: musl opens `/dev/shm/...` from inside
+itself, where the hook's path mapping does not reach, and Android has no
+`/dev/shm`. Python's `multiprocessing` (`Lock`, `Queue`, `Pool`,
+`ProcessPoolExecutor`, `shared_memory`) works on them. They are files in the
+app's storage, not tmpfs, and stay there until a program unlinks them.
+
+A guest path whose rootfs path would not fit in the caller's buffer is refused
+with `ENAMETOOLONG`: on this rootfs a guest path of more than 4048 characters
+(4095 less the 47 of the rootfs's own path). It used to be cut short, which
+could name another file.
+
 Settings shows the engine as a read-only row: **Engine: Cortex (musl)**.
 
 ## Limitations
@@ -114,3 +126,9 @@ Settings shows the engine as a read-only row: **Engine: Cortex (musl)**.
   `CORTEX_ROOT` from what it shows.
 - File ownership is emulated, as in Cortex. There is no real `mount`,
   systemd, or kernel module support.
+- What `/proc` says of a process follows the ids it presents: the owner of its
+  directory, and the `Uid`, `Gid` and `Groups` lines of its status file, as
+  `ps`, `top` and `pgrep -u` read them. A process that changes its ids in
+  memory (`setuid()`) and starts no other program is shown as it was started;
+  the programs it starts carry the new ids.
+- POSIX message queues (`mq_open()`) are not handled.

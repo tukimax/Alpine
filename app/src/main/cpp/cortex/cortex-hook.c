@@ -108,4 +108,5 @@ static void *cortex_next(void *own, const char *name) {
 #include "hook/sockets.c"
 #include "hook/ifaddrs.c"
 #include "hook/sysv_shm.c"
+#include "hook/posix_shm.c"
 #include "hook/memfd_locks.c"

@@ -1,7 +1,9 @@
 # Cortex hook, musl/Alpine port (beta)
 
 Vendored from [ssfuisu/cortex](https://github.com/ssfuisu/cortex) at
-`v1.29.1` (`8f0c2c9408738c95c31bb5fcf73a4d419f15b054`), Apache-2.0.
+`v1.29.1` (`8f0c2c9408738c95c31bb5fcf73a4d419f15b054`), Apache-2.0, with
+`hook/posix_shm.c` and parts of `hook/paths.c`, `hook/files.c` and `hook/net.c`
+from `v1.29.4` (`ef070fc63b17a51c4419568af5e2350e3efe4d52`).
 See `LICENSE` in this directory for the upstream license.
 
 The upstream library targets Ubuntu/glibc. This copy is built against musl and
@@ -44,6 +46,28 @@ The parts of upstream that only serve a Debian/Ubuntu rootfs are not kept:
 
 Upstream's host-test build of the hook (`CORTEX_HOST_TEST`) is not kept either:
 the hook is exercised in the app.
+
+Taken from upstream `v1.29.4`:
+
+- `hook/posix_shm.c`: `shm_open()`, `sem_open()` and their kin, as files of the
+  rootfs's `tmp/shm`. musl opens `/dev/shm/...` from inside itself, where the
+  hook's path mapping does not reach, and Android has no `/dev/shm`, so every
+  one of them failed with ENOENT (Python's `multiprocessing` at its first lock).
+- `hook/paths.c`: a guest path whose rootfs path does not fit in the caller's
+  buffer is refused with ENAMETOOLONG. It used to be cut short, to the name of
+  another file.
+- `hook/files.c`: a process's `/proc` directory and the `Uid`, `Gid` and
+  `Groups` lines of its status file give the ids the process presents, and the
+  made `/proc` files (`stat`, `loadavg`, `uptime`, `vmstat`) are made again on a
+  rewind, with the descriptor bookkeeping that needs in `hook/net.c` (and,
+  beyond upstream, for a copy made with `fcntl(F_DUPFD...)` in
+  `hook/memfd_locks.c`: Python's `os.dup()` makes copies that way).
+
+Not taken from `v1.29.4`: the built-in table of network services (the rootfs
+has `/etc/services`), the `lseek64`/`fseeko64` aliases (musl exports neither),
+the fallback for a refused `close_range` (musl has no
+`posix_spawn_file_actions_addclosefrom_np`), and the start-up for programs that
+load their own loader (the NDK's host tools only).
 
 The shared object is **not** committed. `tools/build-cortex-musl.sh` builds it
 on GitHub Actions with a pinned aarch64 musl cross toolchain, and CI places it

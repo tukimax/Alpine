@@ -198,7 +198,11 @@ int fcntl(int fd, int cmd, ...) {
     va_start(ap, cmd);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    return cortex_fcntl(fd, cmd, arg, CORTEX_TIME64_NAME("__fcntl_time64", "fcntl"), &orig_fcntl);
+    int ret = cortex_fcntl(fd, cmd, arg, CORTEX_TIME64_NAME("__fcntl_time64", "fcntl"), &orig_fcntl);
+    // A copy of a descriptor made this way (Python's os.dup() does) is a copy of a made /proc file too:
+    // rewound, it is made again (files.c)
+    if (ret >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) synth_fd_copy(fd, ret);
+    return ret;
 }
 
 #ifndef __USE_FILE_OFFSET64
@@ -210,7 +214,9 @@ int fcntl64(int fd, int cmd, ...) {
     va_start(ap, cmd);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    return cortex_fcntl(fd, cmd, arg, "fcntl64", &orig_fcntl64);
+    int ret = cortex_fcntl(fd, cmd, arg, "fcntl64", &orig_fcntl64);
+    if (ret >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) synth_fd_copy(fd, ret);
+    return ret;
 }
 #endif
 
