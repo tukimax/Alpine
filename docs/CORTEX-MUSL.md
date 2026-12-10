@@ -72,6 +72,11 @@ When DNS cannot answer, the hook's fallback resolver answers
 reaches its repository (the upstream Ubuntu port kept archive.ubuntu.com and
 deb.debian.org there for `apt`; those are gone from this build).
 
+`localhost` and the names under `.localhost` never reach DNS: the hook answers
+them with `127.0.0.1` and then `::1`. (Android's own `/etc/hosts`, which the C
+library reads, names `::1` `ip6-localhost` only, so their IPv6 answers used to
+depend on what a public DNS server said.)
+
 The `CORTEX_BUN` marker is a property of a bun binary itself: it is added for
 one when it starts and is not passed on to the programs it starts, so a bun
 binary's children and grandchildren keep the real host paths in getcwd() and

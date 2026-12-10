@@ -21,6 +21,11 @@ has small portability changes:
 - `recvmmsg()` follows musl's `unsigned int flags` prototype.
 - The freestanding gosys blob is built by `tools/build-gosys-musl.sh` and
   included, so static Go 1.19+ and static C/C++/Rust programs get path mapping.
+- `localhost` and the names under `.localhost` are answered by the hook:
+  `127.0.0.1`, then `::1`, with the C library's socket types and errors.
+  Android's `/etc/hosts` names `::1` `ip6-localhost` only, so the IPv6 answers
+  and every other spelling of the name used to come from whatever a public
+  DNS server answered.
 
 The parts of upstream that only serve a Debian/Ubuntu rootfs are not kept:
 

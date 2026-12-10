@@ -1169,6 +1169,76 @@ static int rootfs_hosts_addrinfo(int (*orig)(const char *, const char *, const s
     return 0;
 }
 
+// "localhost", with or without the root dot, and anything under ".localhost": loopback names
+// (RFC 6761)
+static int is_localhost_name(const char *node) {
+    if (!node) return 0;
+    size_t n = strlen(node);
+    while (n && node[n - 1] == '.') n--;
+    if (n == 9) return strncasecmp(node, "localhost", 9) == 0;
+    return n >= 10 && strncasecmp(node + n - 10, ".localhost", 10) == 0;
+}
+
+void freeaddrinfo(struct addrinfo *res);
+
+// getaddrinfo() for a loopback name: the C library's answer for 127.0.0.1 and then for ::1, so the
+// socket types, protocols, port and errors are the library's own, in pieces the freeaddrinfo() below
+// frees, with the name as it was given for the canonname. IPv4 first, so that a server listening on
+// 127.0.0.1 only is reached first. The library used to be asked for the name itself, and then the
+// network's DNS servers: Android's /etc/hosts names ::1 "ip6-localhost" only, so "localhost" in its
+// lower-case spelling resolved to 127.0.0.1 alone, and every other spelling ("LOCALHOST",
+// "localhost.", "x.localhost") and the IPv6 ones to what a public DNS server happened to answer.
+static int loopback_addrinfo(int (*orig)(const char *, const char *, const struct addrinfo *, struct addrinfo **),
+                             const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+    if (!orig) return EAI_FAIL;
+    struct addrinfo h;
+    memcpy(&h, hints, sizeof(h));
+    h.ai_flags |= AI_NUMERICHOST;
+    h.ai_flags &= ~AI_CANONNAME;
+    struct addrinfo *head = NULL, *tail = NULL;
+    int err = EAI_NONAME;
+    for (int i = 0; i < 2 && err != EAI_MEMORY; i++) {
+        struct addrinfo *part = NULL;
+        int rc = orig(i == 0 ? "127.0.0.1" : "::1", service, &h, &part);
+        if ((rc != 0 || !part)) {
+            if (rc != 0 && rc != EAI_NONAME && err == EAI_NONAME) err = rc;
+            continue;
+        }
+        for (struct addrinfo *e = part; e; e = e->ai_next) {
+            int v6 = e->ai_family == AF_INET6;
+            if (!e->ai_addr || (e->ai_family != AF_INET && !v6)) continue;
+            const void *addr = v6 ? (const void *)&((const struct sockaddr_in6 *)e->ai_addr)->sin6_addr
+                                 : (const void *)&((const struct sockaddr_in *)e->ai_addr)->sin_addr;
+            int port = ntohs(v6 ? ((const struct sockaddr_in6 *)e->ai_addr)->sin6_port
+                                : ((const struct sockaddr_in *)e->ai_addr)->sin_port);
+            struct addrinfo *ai = alloc_addrinfo(NULL, e->ai_family, addr, port, e->ai_socktype, e->ai_protocol);
+            if (!ai) {
+                err = EAI_MEMORY;
+                break;
+            }
+            if (!head) {
+                head = ai;
+                // as the C library here and the fallback above give it: the name as it was asked for
+                ai->ai_canonname = strdup(node);
+            } else {
+                tail->ai_next = ai;
+            }
+            tail = ai;
+        }
+        freeaddrinfo(part);
+    }
+    if (err == EAI_MEMORY && head) {
+        freeaddrinfo(head);
+        head = NULL;
+    }
+    if (head) {
+        *res = head;
+        return 0;
+    }
+    *res = NULL;
+    return err;
+}
+
 int getaddrinfo(const char *node, const char *service,
                 const struct addrinfo *hints,
                 struct addrinfo **res) {
@@ -1204,10 +1274,13 @@ int getaddrinfo(const char *node, const char *service,
         }
     }
 
-    // Cortex's /etc/hosts first, as nsswitch.conf's "files dns". localhost is left to glibc, which
-    // finds it in Android's /etc/hosts as before (127.0.0.1 only: servers that listen on 127.0.0.1
-    // are still reached through it).
-    if (node && res && !(mod_hints.ai_flags & AI_NUMERICHOST) && strcasecmp(node, "localhost") != 0) {
+    // A loopback name is answered here, without the network's DNS servers (loopback_addrinfo)
+    if (node && res && !(mod_hints.ai_flags & AI_NUMERICHOST) && is_localhost_name(node)) {
+        return loopback_addrinfo(orig_getaddrinfo, node, service, &mod_hints, res);
+    }
+
+    // Cortex's /etc/hosts first, as nsswitch.conf's "files dns"
+    if (node && res && !(mod_hints.ai_flags & AI_NUMERICHOST)) {
         unsigned char bin[16];
         if (inet_pton(AF_INET, node, bin) != 1 && inet_pton(AF_INET6, node, bin) != 1) {
             init_cortex_hook();
