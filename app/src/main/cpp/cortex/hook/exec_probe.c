@@ -883,7 +883,8 @@ static void probe_exec_file(const char *path, struct exec_probe *p) {
     p->runpath[0] = '\0';
     p->runpath_is_rpath = 0;
     if (!path || path[0] == '\0') return;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    // O_NONBLOCK: opening a fifo read-only waits for a writer; the kernel's execve() of one does not
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
     ssize_t n = read(fd, p->hdr, sizeof(p->hdr) - 1);
     p->n = n;
@@ -938,6 +939,20 @@ static void parse_shebang(char *hdr, char **interp, char **interp_arg) {
 static int is_host_interpreter(const char *interp) {
     return strncmp(interp, "/system", 7) == 0 ||
            (g_cortex_root[0] != '\0' && strncmp(interp, g_cortex_root, g_cortex_root_len) != 0);
+}
+
+// What execve() answers for a file of the rootfs that is no program at all (neither an ELF nor a
+// "#!" script), as the kernel would: EACCES for one without a single execute bit, ENOEXEC for one
+// that is executable — which the shells act on by running it as a script. 0 when the kernel is to
+// answer (the file could not be looked at, is no regular file, or is a program). Started as it is,
+// such a file is refused by the kernel before its format is looked at: no file of the app's storage
+// is started directly on Android 10+ (EACCES), and no shell ran a script without a "#!" line.
+static int exec_not_a_program(const char *target, const struct exec_probe *probe) {
+    if (!probe || probe->n < 0 || probe->is_elf || !target) return 0;
+    struct stat st;
+    if (ow_real_fstatat(AT_FDCWD, target, &st, 0) != 0 || !S_ISREG(st.st_mode)) return 0;
+    if (!(st.st_mode & 0111)) return EACCES;
+    return ENOEXEC;
 }
 
 // argv for running `script` with its interpreter: interp [arg] script args... (the script's own

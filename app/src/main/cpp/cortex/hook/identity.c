@@ -758,12 +758,25 @@ int getgrnam_r(const char *name, struct group *grp, char *buf, size_t buflen, st
     return (err == ERANGE) ? ERANGE : 0;
 }
 
+// Whether this program is sshd, or sshd-auth (which it starts): the programs that ask for the
+// privilege separation user.
+static int this_program_is_sshd(void) {
+    init_cortex_hook();
+    if (g_real_exe[0] == '\0') return 0;
+    const char *base = strrchr(g_real_exe, '/');
+    base = base ? base + 1 : g_real_exe;
+    return strcmp(base, "sshd") == 0 || strcmp(base, "sshd-auth") == 0;
+}
+
 // sshd's privilege-separated user is root's ids: Cortex cannot drop privileges (setuid() and
 // setgid() only pretend to), and sshd's unprivileged part checks after dropping them that it cannot
 // take them back, which ended it ("permanently_set_uid: was able to restore old [e]gid"). Like apt's
 // sandbox user (APT::Sandbox::User "root"), it then runs as the rest does.
+// Shown to sshd only. On Alpine "sshd" is a user of the rootfs' own (22:22 in its /etc/passwd), and
+// to every other program it stays that, as getpwuid(22) always said: a program that resolves an
+// owner by name (apk) was told "sshd" is 0:0, and chown sshd:... did not do what getpwuid() said.
 static struct passwd *present_privsep_user_as_root(struct passwd *pwd) {
-    if (pwd && pwd->pw_name && strcmp(pwd->pw_name, "sshd") == 0) {
+    if (pwd && pwd->pw_name && strcmp(pwd->pw_name, "sshd") == 0 && this_program_is_sshd()) {
         pwd->pw_uid = 0;
         pwd->pw_gid = 0;
     }

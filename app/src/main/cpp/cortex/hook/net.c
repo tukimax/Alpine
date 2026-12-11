@@ -15,11 +15,38 @@
 #define CORTEX_DNS_TYPE_A 1
 #define CORTEX_DNS_TYPE_AAAA 28
 #define CORTEX_DNS_MAX_SERVERS 8
+#define CORTEX_DNS_MAX_ADDRS 8   // the addresses of one record type returned for a name
+#define CORTEX_DNS_MAX_SEARCH 4  // the search domains kept, as many as musl keeps
+#define CORTEX_DNS_SEARCH_MAX 256
 
 typedef struct {
     struct sockaddr_storage addr;
     socklen_t len;
 } cortex_dns_server_t;
+
+// Whether the C library's own resolver can be asked to look a name up. musl's reads /etc/resolv.conf
+// (and /etc/hosts) with a system call of its own, which no path mapping reaches: on Android there is
+// no resolv.conf there, so it asks 127.0.0.1, where nothing answers, and every lookup waited out its
+// timeouts (5 s) before the lookup of this file was reached. Looked at once for each process: the
+// file is Android's own, and the call does not go through this library's faccessat(), which would
+// find the rootfs's.
+static int libc_resolver_is_blind(void) {
+    static int known = -1;
+    int v = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (v < 0) {
+        v = call_orig_syscall(SYS_faccessat, (unsigned long)AT_FDCWD, (unsigned long)"/etc/resolv.conf", F_OK, 0, 0, 0) != 0;
+        __atomic_store_n(&known, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+// Whether the C library's own lookup can answer for name without waiting for a resolver: a numeric
+// address needs none, and a name with a colon is one to it (an IPv6 address, or no name at all)
+static int libc_may_resolve(const char *name) {
+    unsigned char a[16];
+    return !name || !libc_resolver_is_blind() ||
+           inet_pton(AF_INET, name, a) == 1 || inet_pton(AF_INET6, name, a) == 1 || strchr(name, ':') != NULL;
+}
 
 // Fills `server` with the DNS server `text` (an IPv4 or IPv6 address, IPv6 optionally with a
 // "%interface" scope) on port 53. Returns 0 for loopback and unspecified addresses (nothing answers
@@ -140,13 +167,16 @@ static int dns_skip_name(const unsigned char *msg, int n, int off) {
     return -1;
 }
 
-// Copies the first address of type `qtype` (4 bytes for A, 16 for AAAA) from the reply `msg` to the
-// query `txid` and returns 0. Returns 1 when the reply says there is no such address (the name does
-// not exist, or has no record of that type): asking other servers would only send the name to more
-// of them. Returns -1 for anything that is worth asking another server about: a failure (SERVFAIL,
-// REFUSED), a truncated, malformed or foreign reply.
-static int dns_parse_answer(const unsigned char *msg, int n, uint16_t txid, int qtype, unsigned char *out) {
-    if (!msg || n < 12) return -1;
+// Copies the addresses of type `qtype` (4 bytes for A, 16 for AAAA) from the reply `msg` to the
+// query `txid` in out (at most max, each once); their number is *count. Returns 0 when there is one.
+// Returns 1 when the reply says there is no such address (the name does not exist, or has no record
+// of that type): asking other servers would only send the name to more of them. Returns -1 for
+// anything that is worth asking another server about: a failure (SERVFAIL, REFUSED), a truncated,
+// malformed or foreign reply.
+static int dns_parse_answer(const unsigned char *msg, int n, uint16_t txid, int qtype, unsigned char *out, int max,
+                            int *count) {
+    *count = 0;
+    if (!msg || n < 12 || !out || max <= 0) return -1;
     if (((msg[0] << 8) | msg[1]) != txid) return -1;
     if (!(msg[2] & 0x80)) return -1; // not a reply
     int rcode = msg[3] & 0x0f;
@@ -161,6 +191,7 @@ static int dns_parse_answer(const unsigned char *msg, int n, uint16_t txid, int 
         off += 4;
     }
     int want = qtype == CORTEX_DNS_TYPE_AAAA ? 16 : 4;
+    int found = 0;
     for (int a = 0; a < ancount; a++) {
         off = dns_skip_name(msg, n, off);
         if (off < 0 || off + 10 > n) return -1;
@@ -170,10 +201,22 @@ static int dns_parse_answer(const unsigned char *msg, int n, uint16_t txid, int 
         off += 10;
         if (off + rdlen > n) return -1;
         if (rtype == qtype && rclass == 1 && rdlen == want) {
-            memcpy(out, msg + off, (size_t)want);
-            return 0;
+            // One slot per address, 16 bytes wide even for IPv4: the caller keeps its addresses
+            // in arrays of 16-byte rows (room for an IPv6 one).
+            int again = 0;
+            for (int k = 0; k < found && !again; k++) {
+                if (memcmp(out + (size_t)k * 16, msg + off, (size_t)want) == 0) again = 1;
+            }
+            if (!again && found < max) {
+                memcpy(out + (size_t)found * 16, msg + off, (size_t)want);
+                found++;
+            }
         }
         off += rdlen;
+    }
+    if (found) {
+        *count = found;
+        return 0;
     }
     return (msg[2] & 0x02) ? -1 : 1; // no such record, unless the reply was truncated
 }
@@ -418,11 +461,60 @@ static in_addr_t get_primary_dns(void) {
 }
 
 
-// The DNS servers in the rootfs resolv.conf (which the app writes from Android's network settings),
-// read again at most every 5 seconds.
-static int get_dns_servers(cortex_dns_server_t *out, int max) {
+// The search domains of a resolv.conf: those of its first "search" line, else of its first "domain"
+// line (as musl reads it), at most max, each shorter than CORTEX_DNS_SEARCH_MAX.
+static int parse_search_domains(const char *text, char out[][CORTEX_DNS_SEARCH_MAX], int max) {
+    const char *best = NULL;
+    size_t best_len = 0;
+    for (const char *line = text; line && *line;) {
+        const char *next = strchr(line, '\n');
+        size_t len = next ? (size_t)(next - line) : strlen(line);
+        char buf[2048];
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+        memcpy(buf, line, len);
+        buf[len] = '\0';
+        char *p = buf;
+        while (*p == ' ' || *p == '\t') p++;
+        char *hash = strchr(p, '#');
+        if (hash) *hash = '\0';
+        int is_search = strncmp(p, "search", 6) == 0 && (p[6] == ' ' || p[6] == '\t');
+        int is_domain = strncmp(p, "domain", 6) == 0 && (p[6] == ' ' || p[6] == '\t');
+        if (is_search) {
+            best = p;
+            best_len = strlen(p);
+            break;
+        }
+        if (is_domain && !best) {
+            best = p;
+            best_len = strlen(p);
+        }
+        line = next ? next + 1 : NULL;
+    }
+    int count = 0;
+    if (best) {
+        char buf[2048];
+        if (best_len >= sizeof(buf)) best_len = sizeof(buf) - 1;
+        memcpy(buf, best, best_len);
+        buf[best_len] = '\0';
+        char *save = NULL;
+        for (char *tok = strtok_r(buf + 6, " \t\r\n", &save); tok && count < max; tok = strtok_r(NULL, " \t\r\n", &save)) {
+            if (*tok && strlen(tok) < CORTEX_DNS_SEARCH_MAX) {
+                snprintf(out[count], CORTEX_DNS_SEARCH_MAX, "%s", tok);
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
+// The DNS servers of the rootfs resolv.conf (which the app writes from Android's network settings)
+// and, with `search`, its search domains, read again at most every 5 seconds. Returns the number of
+// servers copied to out; the number of search domains copied is *nsearch.
+static int dns_config(cortex_dns_server_t *out, int max, char search[][CORTEX_DNS_SEARCH_MAX], int smax, int *nsearch) {
     static cortex_dns_server_t cached[CORTEX_DNS_MAX_SERVERS];
     static int cached_count = 0;
+    static char cached_search[CORTEX_DNS_MAX_SEARCH][CORTEX_DNS_SEARCH_MAX];
+    static int cached_search_count = 0;
     static time_t last_check = 0;
     static int checked = 0;
     static pthread_mutex_t servers_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -445,11 +537,28 @@ static int get_dns_servers(cortex_dns_server_t *out, int max) {
         }
         text[n > 0 ? n : 0] = '\0';
         cached_count = parse_nameservers(text, cached, CORTEX_DNS_MAX_SERVERS);
+        cached_search_count = parse_search_domains(text, cached_search, CORTEX_DNS_MAX_SEARCH);
     }
-    int count = cached_count < max ? cached_count : max;
-    memcpy(out, cached, (size_t)count * sizeof(cached[0]));
+    int count = (out && max > 0) ? (cached_count < max ? cached_count : max) : 0;
+    if (count > 0) memcpy(out, cached, (size_t)count * sizeof(cached[0]));
+    if (search && smax > 0 && nsearch) {
+        int s = cached_search_count < smax ? cached_search_count : smax;
+        for (int i = 0; i < s; i++) memcpy(search[i], cached_search[i], CORTEX_DNS_SEARCH_MAX);
+        *nsearch = s;
+    }
     pthread_mutex_unlock(&servers_mutex);
     return count;
+}
+
+static int get_dns_servers(cortex_dns_server_t *out, int max) {
+    return dns_config(out, max, NULL, 0, NULL);
+}
+
+// The search domains of the rootfs resolv.conf, read again with the servers
+static int get_dns_search(char out[][CORTEX_DNS_SEARCH_MAX], int max) {
+    int n = 0;
+    dns_config(NULL, 0, out, max, &n);
+    return n;
 }
 
 // Where a DNS query to a loopback address goes instead: the network's DNS server, in the family of
@@ -582,67 +691,116 @@ static void add_dns_server(cortex_dns_server_t *list, int *count, int max, const
     list[(*count)++] = *server;
 }
 
-// Looks one address of `name` up itself, for when glibc found none: asks the network's DNS servers,
-// then public ones (IPv4 first, then IPv6, for IPv6-only networks without IPv4 translation), and
-// stops at the first that answers. `qtype` is CORTEX_DNS_TYPE_A (4 bytes into `out`) or
-// CORTEX_DNS_TYPE_AAAA (16 bytes). `*server` is -1 to ask them in turn, or the index of the only
-// server to ask; on return it holds the server that answered (-1 when none did).
-static int dns_lookup(const char *name, int qtype, unsigned char *out, int *server) {
-    if (!name || !out) return -1;
+// Looks one record type of `name` up itself: asks the network's DNS servers, then public ones (IPv4
+// first, then IPv6, for IPv6-only networks without IPv4 translation), and stops at the first that
+// answers. `qtype` is CORTEX_DNS_TYPE_A (4 bytes for an address) or CORTEX_DNS_TYPE_AAAA (16); the
+// addresses, at most max and each once, go to `out`, and their number is returned (0: there is none).
+// `*server` is -1 to ask the servers in turn, or the index of the only one to ask; on return it holds
+// the one that answered (-1 when none did). `*negative` is set when a server answered that there is
+// no such name (or no record of the type): its answer stands, and the other servers are not asked.
+// The name is asked for as it is written and, unless it ends in a dot, with each search domain of
+// resolv.conf appended, as the C library does.
+static int dns_lookup(const char *name, int qtype, unsigned char *out, int max, int *server, int *negative) {
+    if (negative) *negative = 0;
+    if (!name || !out || max <= 0 || !server) return 0;
     int family = qtype == CORTEX_DNS_TYPE_AAAA ? AF_INET6 : AF_INET;
-    if (inet_pton(family, name, out) == 1) return 0;
+    if (inet_pton(family, name, out) == 1) return 1;
+    unsigned char other[16];
+    if (inet_pton(qtype == CORTEX_DNS_TYPE_AAAA ? AF_INET : AF_INET6, name, other) == 1) {
+        // an address of the other family, asked for as a name
+        if (negative) *negative = 1;
+        return 0;
+    }
+
+    // The names to ask for: as written ("example.com." is absolute), then with a search domain
+    const char *candidates[CORTEX_DNS_MAX_SEARCH + 1];
+    char joined[CORTEX_DNS_MAX_SEARCH][CORTEX_DNS_SEARCH_MAX + 256];
+    int ncand = 0;
+    size_t name_len = strlen(name);
+    char plain[256];
+    if (name_len == 0 || name_len >= sizeof(plain)) {
+        if (negative) *negative = 1;
+        return 0;
+    }
+    memcpy(plain, name, name_len + 1);
+    int absolute = plain[name_len - 1] == '.';
+    if (absolute) plain[--name_len] = '\0';
+    candidates[ncand++] = plain;
+    if (!absolute && name_len > 0) {
+        char search[CORTEX_DNS_MAX_SEARCH][CORTEX_DNS_SEARCH_MAX];
+        int nsearch = get_dns_search(search, CORTEX_DNS_MAX_SEARCH);
+        int joined_count = 0;
+        for (int i = 0; i < nsearch && joined_count < CORTEX_DNS_MAX_SEARCH; i++) {
+            int w = snprintf(joined[joined_count], sizeof(joined[0]), "%s.%s", plain, search[i]);
+            if (w > 0 && (size_t)w < sizeof(joined[0])) {
+                candidates[ncand++] = joined[joined_count];
+                joined_count++;
+            }
+        }
+    }
 
     static const char *const k_public_dns[] = {
         "8.8.8.8", "1.1.1.1", "9.9.9.9", "2001:4860:4860::8888", "2606:4700:4700::1111",
     };
     cortex_dns_server_t servers[CORTEX_DNS_MAX_SERVERS + 6];
-    int max = (int)(sizeof(servers) / sizeof(servers[0]));
+    int smax = (int)(sizeof(servers) / sizeof(servers[0]));
     int count = 0;
     cortex_dns_server_t s;
     char primary[INET_ADDRSTRLEN];
     in_addr_t p_dns = get_primary_dns(); // also covers net.dns1 of older Android versions
     if (inet_ntop(AF_INET, &p_dns, primary, sizeof(primary)) && dns_server_from_string(primary, &s)) {
-        add_dns_server(servers, &count, max, &s);
+        add_dns_server(servers, &count, smax, &s);
     }
     cortex_dns_server_t network[CORTEX_DNS_MAX_SERVERS];
     int network_count = get_dns_servers(network, CORTEX_DNS_MAX_SERVERS);
-    for (int i = 0; i < network_count; i++) add_dns_server(servers, &count, max, &network[i]);
+    for (int i = 0; i < network_count; i++) add_dns_server(servers, &count, smax, &network[i]);
     for (size_t i = 0; i < sizeof(k_public_dns) / sizeof(k_public_dns[0]); i++) {
-        if (dns_server_from_string(k_public_dns[i], &s)) add_dns_server(servers, &count, max, &s);
+        if (dns_server_from_string(k_public_dns[i], &s)) add_dns_server(servers, &count, smax, &s);
     }
-
-    unsigned char packet[512];
-    uint16_t txid = generate_dns_txid();
-    int packet_len = dns_build_query(name, qtype, txid, packet, sizeof(packet));
-    if (packet_len < 0) return -1;
 
     int only = *server;
     *server = -1;
-    for (int i = (only >= 0 ? only : 0); i < count && (only < 0 || i == only); i++) {
-        int sock = socket(servers[i].addr.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if (sock < 0) continue;
-
-        struct timeval tv;
-        tv.tv_sec = 0;
-        tv.tv_usec = 600000; // 600ms fast failover
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-        // A connected socket only receives datagrams from that server.
-        if (connect(sock, (const struct sockaddr *)&servers[i].addr, servers[i].len) != 0 ||
-            send(sock, packet, (size_t)packet_len, 0) != packet_len) {
-            close(sock);
-            continue;
+    int answered = 0;
+    for (int c = 0; c < ncand; c++) {
+        unsigned char packet[512];
+        uint16_t txid = generate_dns_txid();
+        int packet_len = dns_build_query(candidates[c], qtype, txid, packet, sizeof(packet));
+        if (packet_len < 0) {
+            // not a name a server can answer for: no such name
+            if (negative) *negative = 1;
+            return 0;
         }
-        unsigned char resp[1500];
-        ssize_t n = recv(sock, resp, sizeof(resp), 0);
-        close(sock);
-        int result = n > 0 ? dns_parse_answer(resp, (int)n, txid, qtype, out) : -1;
-        if (result >= 0) {
-            *server = i;
-            return result == 0 ? 0 : -1;
+        for (int i = (only >= 0 ? only : 0); i < count && (only < 0 || i == only); i++) {
+            int sock = socket(servers[i].addr.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if (sock < 0) continue;
+
+            struct timeval tv;
+            tv.tv_sec = 0;
+            tv.tv_usec = 600000; // 600ms fast failover
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+            // A connected socket only receives datagrams from that server.
+            if (connect(sock, (const struct sockaddr *)&servers[i].addr, servers[i].len) != 0 ||
+                send(sock, packet, (size_t)packet_len, 0) != packet_len) {
+                close(sock);
+                continue;
+            }
+            unsigned char resp[8192];
+            ssize_t n = recv(sock, resp, sizeof(resp), 0);
+            close(sock);
+            int naddrs = 0;
+            int result = n > 0 ? dns_parse_answer(resp, (int)n, txid, qtype, out, max, &naddrs) : -1;
+            if (result >= 0) {
+                *server = i;
+                if (result == 0) return naddrs;
+                // no such name: the other servers would only be told it too
+                answered = 1;
+                break;
+            }
         }
     }
-    return -1;
+    if (negative && answered) *negative = 1;
+    return 0;
 }
 
 // Whether the network's DNS servers are all IPv6 ones, as on an IPv6-only mobile network.
@@ -665,14 +823,69 @@ static int domain_matches(const char *node, const char *suffix) {
     return (node[nlen - slen - 1] == '.');
 }
 
+void freeaddrinfo(struct addrinfo *res);
+
+// Appends to the list (*head, *tail) one addrinfo for the address for each socket type the caller
+// left open, as the C library gives them: datagram, stream and raw. For an IPv6 caller that asked for
+// IPv4-mapped addresses (AI_V4MAPPED), an IPv4 address is the IPv6 one it maps to. 0, or EAI_MEMORY
+// (the list is freed).
+static int append_addrinfos(struct addrinfo **head, struct addrinfo **tail, const char *node, int family,
+                            const unsigned char *addr, int port, int socktype, int protocol, int v4mapped) {
+    int types[3], protos[3], n = 0;
+    if (socktype) {
+        types[n] = socktype;
+        protos[n] = protocol ? protocol : (socktype == SOCK_DGRAM ? IPPROTO_UDP : socktype == SOCK_STREAM ? IPPROTO_TCP : 0);
+        n = 1;
+    } else if (protocol) {
+        types[0] = protocol == IPPROTO_UDP ? SOCK_DGRAM : protocol == IPPROTO_TCP ? SOCK_STREAM : SOCK_RAW;
+        protos[0] = protocol;
+        n = 1;
+    } else {
+        types[0] = SOCK_DGRAM;
+        protos[0] = IPPROTO_UDP;
+        types[1] = SOCK_STREAM;
+        protos[1] = IPPROTO_TCP;
+        types[2] = SOCK_RAW;
+        protos[2] = IPPROTO_IP;
+        n = 3;
+    }
+    unsigned char mapped[16];
+    if (family == AF_INET && v4mapped) {
+        memset(mapped, 0, 10);
+        mapped[10] = mapped[11] = 0xff;
+        memcpy(mapped + 12, addr, 4);
+        addr = mapped;
+        family = AF_INET6;
+    }
+    for (int i = 0; i < n; i++) {
+        struct addrinfo *a = alloc_addrinfo(node, family, addr, port, types[i], protos[i]);
+        if (!a) {
+            freeaddrinfo(*head);
+            *head = *tail = NULL;
+            return EAI_MEMORY;
+        }
+        a->ai_socktype = types[i];
+        a->ai_protocol = protos[i];
+        if (*tail) (*tail)->ai_next = a;
+        else *head = a;
+        *tail = a;
+    }
+    return 0;
+}
+
+// getaddrinfo() for a name that is to be looked up in DNS. The C library's own resolver cannot be
+// used for one on Android (libc_resolver_is_blind above), so this is the lookup that every program
+// of the rootfs goes through; the addresses of a few names are built in for a network whose DNS does
+// not answer at all.
 static int synthesize_fallback_addrinfo(const char *node, const char *service,
                                         const struct addrinfo *hints,
                                         struct addrinfo **res) {
     if (!node || !res) return EAI_NONAME;
 
-    int socktype = (hints && hints->ai_socktype) ? hints->ai_socktype : SOCK_STREAM;
-    int protocol = (hints && hints->ai_protocol) ? hints->ai_protocol : IPPROTO_TCP;
+    int socktype = hints ? hints->ai_socktype : 0;
+    int protocol = hints ? hints->ai_protocol : 0;
     int family = hints ? hints->ai_family : AF_UNSPEC;
+    int hflags = hints ? hints->ai_flags : 0;
 
     int port = 0;
     if (service) {
@@ -703,34 +916,50 @@ static int synthesize_fallback_addrinfo(const char *node, const char *service,
         }
     }
 
-    // The address families the caller asked for: an IPv6-only caller must not get an IPv4 address,
-    // and AF_UNSPEC gets both, IPv6 first on a network whose DNS servers are all IPv6 ones. The second
-    // lookup only asks the server that answered the first, and is skipped when none answered.
-    int want4 = family == AF_UNSPEC || family == AF_INET;
+    // The address families the caller asked for: an IPv6-only caller gets no IPv4 address, unless it
+    // asked for IPv4-mapped ones (AI_V4MAPPED; alone, they are given only when the name has no IPv6
+    // one; with AI_ALL, always), and AF_UNSPEC gets both, IPv6 first on a network whose DNS servers
+    // are all IPv6 ones. The second lookup only asks the server that answered the first, and is
+    // skipped when none answered.
+    int v4mapped = family == AF_INET6 && (hflags & AI_V4MAPPED) != 0;
+    int want4 = family == AF_UNSPEC || family == AF_INET || v4mapped;
     int want6 = family == AF_UNSPEC || family == AF_INET6;
-    int v6_first = want6 && (!want4 || network_dns_is_ipv6_only());
-    unsigned char resolved[16];
-    int server = -1;
-    struct addrinfo *first = NULL;
-    struct addrinfo *second = NULL;
-    if (dns_lookup(node, v6_first ? CORTEX_DNS_TYPE_AAAA : CORTEX_DNS_TYPE_A, resolved, &server) == 0) {
-        first = alloc_addrinfo(node, v6_first ? AF_INET6 : AF_INET, resolved, port, socktype, protocol);
+    int v6_first = want6 && (v4mapped || !want4 || network_dns_is_ipv6_only());
+    int fam1 = v6_first ? AF_INET6 : AF_INET, fam2 = v6_first ? AF_INET : AF_INET6;
+    unsigned char addrs1[CORTEX_DNS_MAX_ADDRS][16], addrs2[CORTEX_DNS_MAX_ADDRS][16];
+    int server = -1, negative = 0, negative2 = 0;
+    int n1 = 0, n2 = 0;
+    if (v6_first ? want6 : want4) {
+        n1 = dns_lookup(node, v6_first ? CORTEX_DNS_TYPE_AAAA : CORTEX_DNS_TYPE_A, addrs1[0], CORTEX_DNS_MAX_ADDRS, &server, &negative);
     }
-    if (want4 && want6 && server >= 0 &&
-        dns_lookup(node, v6_first ? CORTEX_DNS_TYPE_A : CORTEX_DNS_TYPE_AAAA, resolved, &server) == 0) {
-        second = alloc_addrinfo(node, v6_first ? AF_INET : AF_INET6, resolved, port, socktype, protocol);
+    if (server >= 0 && (v6_first ? want4 : want6)) {
+        n2 = dns_lookup(node, v6_first ? CORTEX_DNS_TYPE_A : CORTEX_DNS_TYPE_AAAA, addrs2[0], CORTEX_DNS_MAX_ADDRS, &server, &negative2);
     }
-    if (first && second) {
-        first->ai_next = second;
+    if (v4mapped && !(hflags & AI_ALL) && (v6_first ? n1 > 0 : n2 > 0)) {
+        // AI_V4MAPPED without AI_ALL: the IPv4 addresses only when the name has no IPv6 one
+        if (v6_first) n2 = 0;
+        else n1 = 0;
     }
-    struct addrinfo *ai = first ? first : second;
-    if (ai) {
-        *res = ai;
+    struct addrinfo *head = NULL, *tail = NULL;
+    int err = 0;
+    for (int i = 0; i < n1 && err == 0; i++) {
+        err = append_addrinfos(&head, &tail, node, fam1, addrs1[i], port, socktype, protocol, v4mapped);
+    }
+    for (int i = 0; i < n2 && err == 0; i++) {
+        err = append_addrinfos(&head, &tail, node, fam2, addrs2[i], port, socktype, protocol, v4mapped);
+    }
+    if (err) return err;
+    if (head) {
+        *res = head;
         return 0;
     }
 
     // The built-in addresses below are IPv4 ones.
     if (family == AF_INET6) return EAI_NONAME;
+
+    // A server answered that there is no such name (or no record of the address families asked for):
+    // its answer stands. The addresses below are for a network whose DNS does not answer at all.
+    if (negative || negative2) return EAI_NONAME;
 
     // The Alpine mirror: when DNS does not answer, apk still reaches its repository through the
     // CDN's fixed addresses (the Ubuntu port kept archive.ubuntu.com/deb.debian.org here for apt).
@@ -809,7 +1038,8 @@ static int synthesize_fallback_addrinfo(const char *node, const char *service,
         }
     }
 
-    return EAI_NONAME;
+    // No server answered: a failure to try again, as the C library answers it
+    return EAI_AGAIN;
 }
 
 // Cortex's /etc/services. glibc reads /etc/services from inside itself, and Android has none: every
@@ -1288,14 +1518,26 @@ int getaddrinfo(const char *node, const char *service,
         }
     }
 
-    int ret = orig_getaddrinfo ? orig_getaddrinfo(node, service, &mod_hints, res) : EAI_FAIL;
+    // The C library's own lookup, when it can look a name up. Its resolver reads /etc/resolv.conf with
+    // a system call of its own, where no path mapping reaches (libc_resolver_is_blind above): where
+    // Android has none, it asks 127.0.0.1, where nothing answers, and every lookup waited out its
+    // timeouts (5 s) before the lookup below was reached. A name that needs DNS is looked up there.
+    unsigned char numeric[16];
+    int libc_looks = !node || (hints && (hints->ai_flags & AI_NUMERICHOST)) || strchr(node, ':') != NULL ||
+                     inet_pton(AF_INET, node, numeric) == 1 || inet_pton(AF_INET6, node, numeric) == 1 ||
+                     !libc_resolver_is_blind();
+    int ret = libc_looks ? (orig_getaddrinfo ? orig_getaddrinfo(node, service, &mod_hints, res) : EAI_FAIL) : EAI_NONAME;
     // A numeric-only lookup must never turn into a DNS query.
     if ((ret != 0 || !res || !*res) && node && !(hints && (hints->ai_flags & AI_NUMERICHOST))) {
         int fallback = synthesize_fallback_addrinfo(node, service, hints, res);
-        // When the fallback finds nothing either, glibc's own error (EAI_AGAIN: try again later,
-        // EAI_NONAME: no such name) is the more precise one — except for a service name the
-        // fallback rejected, which is the precise answer whatever the lookup said.
-        if (fallback == 0 || ret == 0 || fallback == EAI_SERVICE) ret = fallback;
+        if (libc_looks) {
+            // When the fallback finds nothing either, the C library's own error (EAI_AGAIN: try again
+            // later, EAI_NONAME: no such name) is the more precise one — except for a service name the
+            // fallback rejected, which is the precise answer whatever the lookup said.
+            if (fallback == 0 || ret == 0 || fallback == EAI_SERVICE) ret = fallback;
+        } else {
+            ret = fallback;
+        }
     }
     return ret;
 }
@@ -1386,11 +1628,6 @@ int res_nquery(res_state statp, const char *dname, int class, int type,
                unsigned char *answer, int anslen) {
     static int (*orig_res_nquery)(res_state, const char *, int, int, unsigned char *, int) = NULL;
     if (!orig_res_nquery) orig_res_nquery = (int (*)(res_state, const char *, int, int, unsigned char *, int))dlsym(RTLD_NEXT, "res_nquery");
-    // DNS SRV queries are optional for APT mirrors and frequently cause delays or issues
-    if (type == 33 /* T_SRV */) {
-        h_errno = NO_DATA;
-        return -1;
-    }
     return orig_res_nquery ? orig_res_nquery(statp, dname, class, type, answer, anslen) : -1;
 }
 
@@ -1398,10 +1635,6 @@ int res_query(const char *dname, int class, int type,
               unsigned char *answer, int anslen) {
     static int (*orig_res_query)(const char *, int, int, unsigned char *, int) = NULL;
     if (!orig_res_query) orig_res_query = (int (*)(const char *, int, int, unsigned char *, int))dlsym(RTLD_NEXT, "res_query");
-    if (type == 33 /* T_SRV */) {
-        h_errno = NO_DATA;
-        return -1;
-    }
     return orig_res_query ? orig_res_query(dname, class, type, answer, anslen) : -1;
 }
 
@@ -1409,10 +1642,6 @@ int res_nsearch(res_state statp, const char *dname, int class, int type,
                 unsigned char *answer, int anslen) {
     static int (*orig_res_nsearch)(res_state, const char *, int, int, unsigned char *, int) = NULL;
     if (!orig_res_nsearch) orig_res_nsearch = (int (*)(res_state, const char *, int, int, unsigned char *, int))dlsym(RTLD_NEXT, "res_nsearch");
-    if (type == 33 /* T_SRV */) {
-        h_errno = NO_DATA;
-        return -1;
-    }
     return orig_res_nsearch ? orig_res_nsearch(statp, dname, class, type, answer, anslen) : -1;
 }
 
@@ -1420,10 +1649,6 @@ int res_search(const char *dname, int class, int type,
                unsigned char *answer, int anslen) {
     static int (*orig_res_search)(const char *, int, int, unsigned char *, int) = NULL;
     if (!orig_res_search) orig_res_search = (int (*)(const char *, int, int, unsigned char *, int))dlsym(RTLD_NEXT, "res_search");
-    if (type == 33 /* T_SRV */) {
-        h_errno = NO_DATA;
-        return -1;
-    }
     return orig_res_search ? orig_res_search(dname, class, type, answer, anslen) : -1;
 }
 
@@ -1505,37 +1730,36 @@ static struct hostent *cx_static_hostent(const char *name, int af) {
     static __thread struct hostent he;
     static __thread char buf[sizeof(char *) * (CX_HOSTENT_MAX_ADDRS + 3) + 16 * CX_HOSTENT_MAX_ADDRS + 1100];
     int herr = HOST_NOT_FOUND;
-    if (!name || strlen(name) > 1024 || cx_fill_hostent(name, af, &he, buf, sizeof(buf), &herr) != 0) return NULL;
+    if (!name || strlen(name) > 1024 || cx_fill_hostent(name, af, &he, buf, sizeof(buf), &herr) != 0) {
+        h_errno = herr;
+        return NULL;
+    }
     return &he;
 }
 
 struct hostent *gethostbyname(const char *name) {
     static struct hostent *(*orig_gethostbyname)(const char *) = NULL;
     if (!orig_gethostbyname) orig_gethostbyname = (struct hostent *(*)(const char *))dlsym(RTLD_NEXT, "gethostbyname");
-    struct hostent *ret = orig_gethostbyname ? orig_gethostbyname(name) : NULL;
+    // Asked of the C library only when it can look the name up without waiting for a resolver (libc_may_resolve above)
+    struct hostent *ret = (orig_gethostbyname && libc_may_resolve(name)) ? orig_gethostbyname(name) : NULL;
     if (ret || !name) return ret;
-    int saved_herr = h_errno;
-    ret = cx_static_hostent(name, AF_INET);
-    if (!ret) h_errno = saved_herr;
-    return ret;
+    return cx_static_hostent(name, AF_INET);
 }
 
 struct hostent *gethostbyname2(const char *name, int af) {
     static struct hostent *(*orig_gethostbyname2)(const char *, int) = NULL;
     if (!orig_gethostbyname2) orig_gethostbyname2 = (struct hostent *(*)(const char *, int))dlsym(RTLD_NEXT, "gethostbyname2");
-    struct hostent *ret = orig_gethostbyname2 ? orig_gethostbyname2(name, af) : NULL;
+    // Asked of the C library only when it can look the name up without waiting for a resolver (libc_may_resolve above)
+    struct hostent *ret = (orig_gethostbyname2 && libc_may_resolve(name)) ? orig_gethostbyname2(name, af) : NULL;
     if (ret || !name) return ret;
-    int saved_herr = h_errno;
-    ret = cx_static_hostent(name, af);
-    if (!ret) h_errno = saved_herr;
-    return ret;
+    return cx_static_hostent(name, af);
 }
 
 int gethostbyname2_r(const char *name, int af, struct hostent *ret, char *buf, size_t buflen,
                      struct hostent **result, int *h_errnop) {
     static int (*orig)(const char *, int, struct hostent *, char *, size_t, struct hostent **, int *) = NULL;
     if (!orig) orig = (int (*)(const char *, int, struct hostent *, char *, size_t, struct hostent **, int *))dlsym(RTLD_NEXT, "gethostbyname2_r");
-    int rc = orig ? orig(name, af, ret, buf, buflen, result, h_errnop) : ENOENT;
+    int rc = (orig && libc_may_resolve(name)) ? orig(name, af, ret, buf, buflen, result, h_errnop) : ENOENT;
     if ((rc == 0 && result && *result) || rc == ERANGE || !name || !result) return rc;
     int herr = HOST_NOT_FOUND;
     int fill = cx_fill_hostent(name, af, ret, buf, buflen, &herr);
@@ -1550,14 +1774,16 @@ int gethostbyname2_r(const char *name, int af, struct hostent *ret, char *buf, s
         errno = ERANGE;
         return ERANGE;
     }
-    return rc;
+    *result = NULL;
+    if (h_errnop) *h_errnop = herr;
+    return ENOENT;
 }
 
 int gethostbyname_r(const char *name, struct hostent *ret, char *buf, size_t buflen,
                     struct hostent **result, int *h_errnop) {
     static int (*orig)(const char *, struct hostent *, char *, size_t, struct hostent **, int *) = NULL;
     if (!orig) orig = (int (*)(const char *, struct hostent *, char *, size_t, struct hostent **, int *))dlsym(RTLD_NEXT, "gethostbyname_r");
-    int rc = orig ? orig(name, ret, buf, buflen, result, h_errnop) : ENOENT;
+    int rc = (orig && libc_may_resolve(name)) ? orig(name, ret, buf, buflen, result, h_errnop) : ENOENT;
     if ((rc == 0 && result && *result) || rc == ERANGE || !name || !result) return rc;
     int herr = HOST_NOT_FOUND;
     int fill = cx_fill_hostent(name, AF_INET, ret, buf, buflen, &herr);
@@ -1572,5 +1798,7 @@ int gethostbyname_r(const char *name, struct hostent *ret, char *buf, size_t buf
         errno = ERANGE;
         return ERANGE;
     }
-    return rc;
+    *result = NULL;
+    if (h_errnop) *h_errnop = herr;
+    return ENOENT;
 }

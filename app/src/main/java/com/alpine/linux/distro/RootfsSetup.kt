@@ -4,6 +4,7 @@ import android.system.Os
 import android.util.Log
 import com.alpine.linux.util.FileUtil
 import java.io.File
+import java.io.IOException
 
 /**
  * Idempotent fixes applied to the rootfs before every session start, so a
@@ -32,18 +33,64 @@ internal object RootfsSetup {
         prepareRuntimeDirectories(rootfs)
     }
 
+    /**
+     * Name of the passwd entry for the app's own uid. Programs without the hook (Go and
+     * static ones) see themselves as that uid and need an entry for it. The name must not be
+     * "root", which the file already has: with a second entry of that name, tools that
+     * resolve an owner by name take the last one, so apk gave every file it installed the
+     * app's uid — and the hook, recording each, filled its table of owners.
+     */
+    private const val APP_USER = "android"
+
     private fun repairPasswd(rootfs: File) {
         val uid = android.os.Process.myUid()
         val passwd = File(rootfs, "etc/passwd")
+        val existing = try {
+            if (passwd.isFile) passwd.readText() else ""
+        } catch (e: IOException) {
+            Log.w(TAG, "cannot read ${passwd.absolutePath}: ${e.message}")
+            return
+        }
         // Match the uid field specifically (name:passwd:uid:gid:...), not any
         // occurrence of the number in a foreign line.
-        val hasEntry = passwd.exists() && passwd.readLines().any { line ->
-            line.startsWith("root:") && line.split(':').getOrNull(2) == uid.toString()
+        fun namesUid(line: String, name: String) =
+            line.startsWith("$name:") && line.split(':').getOrNull(2) == uid.toString()
+
+        val lines = if (existing.isEmpty()) emptyList() else existing.lines()
+        if (lines.any { namesUid(it, APP_USER) }) return
+        // A build before this name used "root" for the entry: it is renamed, not left as a
+        // second user of that name.
+        val renamed = lines.any { namesUid(it, "root") }
+        val updated = if (renamed) {
+            lines.map { if (namesUid(it, "root")) "$APP_USER:${it.substringAfter(':')}" else it }
+        } else {
+            lines + "$APP_USER:x:$uid:0:root:/root:/bin/sh"
         }
-        if (hasEntry) return
-        passwd.parentFile?.mkdirs()
-        passwd.appendText("root:x:$uid:0:root:/root:/bin/sh\n")
-        Log.i(TAG, "Added passwd entry for uid $uid")
+        try {
+            passwd.parentFile?.mkdirs()
+            writePasswd(passwd, updated.joinToString("\n") + "\n")
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot write ${passwd.absolutePath}: ${e.message}")
+            return
+        }
+        Log.i(TAG, if (renamed) "Renamed the passwd entry of uid $uid to $APP_USER" else "Added passwd entry for uid $uid")
+    }
+
+    /** Replaces the passwd file whole (a program may be reading it): by rename, or through a link. */
+    private fun writePasswd(passwd: File, content: String) {
+        if (FileUtil.isSymlink(passwd)) {
+            passwd.writeText(content)
+            return
+        }
+        val tmp = File(passwd.parentFile, ".passwd.${System.nanoTime()}")
+        try {
+            tmp.writeText(content)
+            Os.chmod(tmp.absolutePath, 0x1A4) // 0644
+            Os.rename(tmp.absolutePath, passwd.absolutePath)
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
+        }
     }
 
     private fun ensureSupplementaryGroups(rootfs: File) {

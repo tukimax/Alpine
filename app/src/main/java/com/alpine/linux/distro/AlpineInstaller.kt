@@ -262,8 +262,11 @@ class AlpineInstaller(private val context: Context, private val scope: Coroutine
                 }
             }
             entry.isDirectory -> {
+                // The entry's own mode (the minirootfs ships /root and /etc/ssl/private as
+                // 0700), with the owner's rights: the app itself must be able to walk and
+                // repair the tree. Every directory used to be made 0755.
                 target.mkdirs()
-                runCatching { Os.chmod(target.absolutePath, MODE_0755) }
+                runCatching { Os.chmod(target.absolutePath, (entry.mode and 0xFFF) or MODE_0700) }
             }
             else -> {
                 target.parentFile?.mkdirs()
@@ -322,6 +325,7 @@ class AlpineInstaller(private val context: Context, private val scope: Coroutine
         const val BUFFER_BYTES = 65536
         const val MODE_0755 = 0x1ED
         const val MODE_0644 = 0x1A4
+        const val MODE_0700 = 0x1C0
 
         /** gzip-compressed rootfs archives decompress roughly 2:1. */
         const val ROOTFS_EXPANSION_FACTOR = 2L

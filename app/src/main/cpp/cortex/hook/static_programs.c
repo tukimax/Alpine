@@ -300,6 +300,14 @@ static int prepare_static_program_ex(const char *path, int go_only) {
         }
     }
 
+    // The dynamic linker makes its own way, as a program (ldd, "ld.so --list") and as the loader of
+    // every dynamic one: never patched. The calls Android's filter blocks in it are answered by the
+    // SIGSYS handler, as they are in every program it starts. It used to be patched in place below,
+    // which rewrote the rootfs's libc file the first time ldd ran.
+    if (!go_only && is_ld_linux(path)) {
+        close(fd);
+        return 0;
+    }
     struct cortex_phdr ph[64];
     uint16_t machine = 0;
     int n = read_elf_phdrs(fd, &machine, ph, 64);

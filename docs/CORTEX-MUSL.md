@@ -64,10 +64,22 @@ hardware that enforces 16-byte alignment of SP-based accesses — the beta's
 target device does. With `--` the entry stack is 16-byte aligned for any
 number of options.
 
+Starting the loader directly (`ldd`, `ld-musl --list`, `ld-musl PROGRAM`) works
+too: the hook maps the program and adds the rootfs library path, and it does
+not rewrite the loader file itself.
+
 If a local build lacks the native pieces, the session fails with
 "Cortex engine is missing from this APK" instead of using another engine.
 
-When DNS cannot answer, the hook's fallback resolver answers
+The hook resolves names itself when the C library's resolver cannot: musl
+reads `/etc/resolv.conf` inside itself, where the hook's path mapping does not
+reach, and Android has none, so the library would ask 127.0.0.1 and wait out
+its timeouts for every name. The hook asks the nameservers of the rootfs's
+`resolv.conf` (and Android's `net.dns1` when it is set), then public ones; it
+returns every address a reply holds, follows the first `search`/`domain` line,
+and answers A, AAAA and IPv4-mapped IPv6 (`AI_V4MAPPED`) requests. A name the
+server says does not exist is `EAI_NONAME`, not one of the built-in addresses:
+those are used only when no server answers at all. Then the fallback answers
 `*.alpinelinux.org` with the mirror CDN's fixed addresses, so `apk` still
 reaches its repository (the upstream Ubuntu port kept archive.ubuntu.com and
 deb.debian.org there for `apt`; those are gone from this build).
@@ -76,6 +88,12 @@ deb.debian.org there for `apt`; those are gone from this build).
 them with `127.0.0.1` and then `::1`. (Android's own `/etc/hosts`, which the C
 library reads, names `::1` `ip6-localhost` only, so their IPv6 answers used to
 depend on what a public DNS server said.)
+
+Processes are named after the program, not the loader: the hook sets `comm`
+from `--argv0` at startup, and `/proc/PID/cmdline` is presented without the
+loader's `--preload`/`--library-path` options — the name the program was
+started under (else the program's name) and its arguments are what `ps`,
+`top`, `pgrep -x`, `pidof` and a program reading its own arguments see.
 
 The `CORTEX_BUN` marker is a property of a bun binary itself: it is added for
 one when it starts and is not passed on to the programs it starts, so a bun
@@ -86,10 +104,19 @@ Programs patched by an older hook build that mistook aarch64 syscall 80
 fstat sites with the plain call.
 
 Before every session the rootfs links are rewritten to host-absolute targets
-(the hook's `readlink()` hides the prefix from guest programs). PATH puts
-`/sbin` before `/usr/sbin` and `/usr/bin` before `/bin`, because the Alpine
-3.24 rootfs contains duplicate binaries (notably `apk` and `nano`) and only the
-first copy works through the hook.
+(the hook's `readlink()` hides the prefix from guest programs). `/bin`,
+`/sbin`, `/usr/bin` and `/usr/sbin` are real, separate directories (this is
+not a merged-/usr rootfs), and PATH lists all four. The hook presents a file
+only under the spelling that exists: it no longer makes `/bin/nano` or
+`/usr/sbin/apk` appear when the file is in `/usr/bin` or `/sbin`, so the view
+matches what Alpine's own tools see.
+
+The installer gives the app's kernel user a passwd entry named `android`
+(renaming the duplicate `root` entry older installs left). The hook presents
+that uid as root, records the owners programs give files in
+`$CORTEX_ROOT/var/lib/cortex/owners`, and maps a `chown` of the app's own uid
+or gid back to root. A table written by an older build, which recorded the app
+user for every file `apk` installed, has those records taken out once.
 
 `/dev/shm` is the rootfs's `tmp/shm`. The hook answers `shm_open()`,
 `sem_open()` and their kin itself: musl opens `/dev/shm/...` from inside

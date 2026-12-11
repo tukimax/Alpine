@@ -270,6 +270,9 @@ static int ids_setgroups(size_t n, const gid_t *list) {
 #define CORTEX_OW_EMPTY 0u
 #define CORTEX_OW_USED 1u
 #define CORTEX_OW_DELETED 2u
+// t->pad[0]: the records of the app's own user are not in the table (none were made, or they are
+// taken out: ow_purge_app_uid_records)
+#define CORTEX_OW_FLAG_PURGED 1u
 
 typedef struct {
     uint64_t dev, ino;
@@ -311,6 +314,50 @@ static long ow_now_seconds(void) {
 #endif
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return (long)ts.tv_sec;
     return 0;
+}
+
+// Takes out the records of files said to be of the app's own user. The kernel's app user is the root
+// the programs see, so there is no such user to give a file to: apk resolved the name "root" to a
+// second passwd entry of that user and had every file it installed recorded this way, until the
+// table was full and no owner could be recorded any more. With the writers' lock on the table's file
+// (waited for only with `wait`): 1 when the table has no such record, 0 when the lock was not to be
+// had now (the table is looked for again later).
+static int ow_purge_app_uid_records(cortex_ow_table_t *t, int wait) {
+    ids_load_app();
+    uid_t app = __atomic_load_n(&g_app_uid, __ATOMIC_RELAXED);
+    if (app == (uid_t)-1) return 1;
+    char path[PATH_MAX];
+    if (!ow_table_path(path, sizeof(path))) return 1;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    for (;;) {
+        if (syscall(SYS_fcntl, fd, wait ? F_SETLKW : F_SETLK, &fl) == 0) break;
+        if (wait && errno == EINTR) continue;
+        syscall(SYS_close, fd);
+        return 0;
+    }
+    if (!(__atomic_load_n(&t->pad[0], __ATOMIC_RELAXED) & CORTEX_OW_FLAG_PURGED)) {
+        if (t->seq & 1) __atomic_store_n(&t->seq, t->seq + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->seq, t->seq + 1, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (uint32_t i = 0; i < CORTEX_OW_SLOTS; i++) {
+            cortex_ow_slot_t *s = &t->slots[i];
+            if (s->state == CORTEX_OW_USED && s->uid == (uint32_t)app) {
+                s->state = CORTEX_OW_DELETED;
+                t->used--;
+                t->deleted++;
+            }
+        }
+        __atomic_store_n(&t->pad[0], CORTEX_OW_FLAG_PURGED, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __atomic_store_n(&t->seq, t->seq + 1, __ATOMIC_RELEASE);
+    }
+    syscall(SYS_close, fd);
+    return 1;
 }
 
 // Maps the table: readers (create = 0) get NULL while no process has made the file, and look for
@@ -370,8 +417,16 @@ static cortex_ow_table_t *ow_table(int create) {
                                 __atomic_load_n(&t->version, __ATOMIC_ACQUIRE) != CORTEX_OW_VERSION) {
                                 memset(t, 0, sizeof(*t));
                                 t->version = CORTEX_OW_VERSION;
+                                t->pad[0] = CORTEX_OW_FLAG_PURGED;
                                 __atomic_store_n(&t->magic, CORTEX_OW_MAGIC, __ATOMIC_RELEASE);
                             }
+                        }
+                        // A table of an earlier build may hold records of the app's own user: taken
+                        // out once, here where a process first maps it
+                        if (!(__atomic_load_n(&t->pad[0], __ATOMIC_RELAXED) & CORTEX_OW_FLAG_PURGED) &&
+                            !ow_purge_app_uid_records(t, create)) {
+                            munmap(m, CORTEX_OW_MAP_SIZE);
+                            t = NULL;
                         }
                     }
                 }
@@ -659,6 +714,16 @@ static int fake_chown(int dirfd, const char *path, uid_t owner, gid_t group, int
         return 0;
     }
     const cortex_ids_t *ids = ids_now();
+    // The kernel's app user is the root the programs see: a request for it is one for root (it must
+    // not be recorded as a user of its own — apk asked for it by the name "root", which once named
+    // two users, and had every file it installed recorded that way)
+    ids_load_app();
+    if (!ids_app_mode()) {
+        uid_t app = __atomic_load_n(&g_app_uid, __ATOMIC_RELAXED);
+        gid_t app_gid = __atomic_load_n(&g_app_gid, __ATOMIC_RELAXED);
+        if (app != (uid_t)-1 && owner == app) owner = 0;
+        if (app_gid != (gid_t)-1 && group == app_gid) group = 0;
+    }
     uid_t new_uid = owner == (uid_t)-1 ? st.st_uid : owner;
     gid_t new_gid = group == (gid_t)-1 ? st.st_gid : group;
     if (ids->e != 0) {

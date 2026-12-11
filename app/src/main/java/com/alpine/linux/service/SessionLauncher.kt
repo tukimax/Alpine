@@ -163,9 +163,10 @@ export PATH=/usr/local/sbin:/usr/local/bin:/sbin:/usr/sbin:/usr/bin:/bin
 shopt -s checkwinsize histappend
 HISTSIZE=1000
 HISTFILESIZE=2000
-# getcwd() is the real app path in Cortex mode; show the guest path instead,
-# with the home directory as "~" like Termux.
-PROMPT_COMMAND='__alpine_pwd="${'$'}{PWD#"${'$'}CORTEX_ROOT"}"; [ -n "${'$'}__alpine_pwd" ] || __alpine_pwd=/; case "${'$'}__alpine_pwd" in "${'$'}HOME"|"${'$'}HOME"/*) __alpine_pwd="~${'$'}{__alpine_pwd#"${'$'}HOME"}";; esac'
+# getcwd() gives the guest path; show it with the home directory as "~". HOME may be
+# the guest path (/root) or the real one (a program started by a bun binary inherits
+# the real paths the hook gives bun), so the rootfs prefix is taken off both.
+PROMPT_COMMAND='__alpine_pwd="${'$'}{PWD#"${'$'}CORTEX_ROOT"}"; [ -n "${'$'}__alpine_pwd" ] || __alpine_pwd=/; __alpine_home="${'$'}{HOME#"${'$'}CORTEX_ROOT"}"; [ -n "${'$'}__alpine_home" ] || __alpine_home=/; case "${'$'}__alpine_home" in /) ;; *) case "${'$'}__alpine_pwd" in "${'$'}__alpine_home"|"${'$'}__alpine_home"/*) __alpine_pwd="~${'$'}{__alpine_pwd#"${'$'}__alpine_home"}";; esac ;; esac'
 PS1='\[\e[1;32m\]${'$'}{__alpine_pwd}\[\e[0m\] ${'$'} '
 alias ls='ls --color=auto'
 alias ll='ls -lah --color=auto'

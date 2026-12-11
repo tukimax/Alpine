@@ -204,31 +204,16 @@ int mkdirat(int dirfd, const char *pathname, mode_t mode) {
     return ret;
 }
 
-static void ensure_dir_exists(const char *path) {
-    if (!path || path[0] == '\0') return;
-    char tmp[PATH_MAX];
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            mkdir(tmp, 0755);
-            *p = '/';
-        }
-    }
-    mkdir(tmp, 0755);
-}
-
-// Hook inotify_add_watch
+// Hook inotify_add_watch. The path is mapped, and the kernel's answer is given as it is: a
+// directory that does not exist is ENOENT. (It used to be made here, with 0755, so that the watch
+// was set: a program that waits for a directory to appear found it there, empty, and the program
+// meant to make it then could not.)
 int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
     static int (*orig_inotify_add_watch)(int, const char *, uint32_t) = NULL;
     if (!orig_inotify_add_watch) orig_inotify_add_watch = (int (*)(int, const char *, uint32_t))dlsym(RTLD_NEXT, "inotify_add_watch");
     if (!pathname) return -1;
     char buf[PATH_MAX];
     const char *target = rewrite_path(pathname, buf, sizeof(buf));
-    if (target && access(target, F_OK) != 0) {
-        ensure_dir_exists(target);
-    }
     return orig_inotify_add_watch ? orig_inotify_add_watch(fd, target, mask) : -1;
 }
 
@@ -355,11 +340,6 @@ ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
     char *into = bufsiz < sizeof(full) ? full : buf;
     size_t into_size = bufsiz < sizeof(full) ? sizeof(full) : bufsiz;
     ssize_t ret = orig_readlink ? orig_readlink(target, into, into_size) : -1;
-    if (ret < 0 && errno == ENOENT) {
-        char alt[PATH_MAX];
-        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
-        if (retry) ret = orig_readlink(retry, into, into_size);
-    }
     ret = postprocess_readlink(pathname, into, ret);
     return into == buf ? ret : readlink_into(buf, bufsiz, full, ret);
 }
@@ -383,11 +363,6 @@ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
     char *into = bufsiz < sizeof(full) ? full : buf;
     size_t into_size = bufsiz < sizeof(full) ? sizeof(full) : bufsiz;
     ssize_t ret = orig_readlinkat ? orig_readlinkat(dirfd, target, into, into_size) : -1;
-    if (ret < 0 && errno == ENOENT && pathname && pathname[0] == '/') {
-        char alt[PATH_MAX];
-        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
-        if (retry) ret = orig_readlinkat(dirfd, retry, into, into_size);
-    }
     ret = postprocess_readlink(pathname, into, ret);
     return into == buf ? ret : readlink_into(buf, bufsiz, full, ret);
 }
@@ -436,20 +411,33 @@ ssize_t lgetxattr(const char *path, const char *name, void *value, size_t size) 
     return orig_lgetxattr ? orig_lgetxattr(rewrite_path(path, pbuf, sizeof(pbuf)), name, value, size) : -1;
 }
 
+// The names of the extended attributes, with "security.selinux" left out (Android's label: the
+// programs of the rootfs do not use SELinux). The size asked for (size 0) is that of the list a
+// call with a buffer returns: it used to count the label too, 27 against 10 for "user.test".
+static ssize_t list_without_selinux(ssize_t (*orig)(const char *, char *, size_t), const char *path, char *list, size_t size) {
+    ssize_t ret = orig ? orig(path, list, size) : -1;
+    if (size > 0) return drop_selinux_xattr(list, ret);
+    if (ret <= 0) return ret;
+    char *all = malloc((size_t)ret);
+    if (!all) return ret;
+    ssize_t got = orig(path, all, (size_t)ret);
+    ssize_t out = (got > 0) ? drop_selinux_xattr(all, got) : ret;
+    free(all);
+    return out;
+}
+
 ssize_t listxattr(const char *path, char *list, size_t size) {
     static ssize_t (*orig_listxattr)(const char *, char *, size_t) = NULL;
     if (!orig_listxattr) orig_listxattr = (ssize_t (*)(const char *, char *, size_t))dlsym(RTLD_NEXT, "listxattr");
     char pbuf[PATH_MAX];
-    ssize_t ret = orig_listxattr ? orig_listxattr(rewrite_path(path, pbuf, sizeof(pbuf)), list, size) : -1;
-    return size > 0 ? drop_selinux_xattr(list, ret) : ret;
+    return list_without_selinux(orig_listxattr, rewrite_path(path, pbuf, sizeof(pbuf)), list, size);
 }
 
 ssize_t llistxattr(const char *path, char *list, size_t size) {
     static ssize_t (*orig_llistxattr)(const char *, char *, size_t) = NULL;
     if (!orig_llistxattr) orig_llistxattr = (ssize_t (*)(const char *, char *, size_t))dlsym(RTLD_NEXT, "llistxattr");
     char pbuf[PATH_MAX];
-    ssize_t ret = orig_llistxattr ? orig_llistxattr(rewrite_path(path, pbuf, sizeof(pbuf)), list, size) : -1;
-    return size > 0 ? drop_selinux_xattr(list, ret) : ret;
+    return list_without_selinux(orig_llistxattr, rewrite_path(path, pbuf, sizeof(pbuf)), list, size);
 }
 
 ssize_t fgetxattr(int fd, const char *name, void *value, size_t size) {
@@ -466,7 +454,14 @@ ssize_t flistxattr(int fd, char *list, size_t size) {
     static ssize_t (*orig_flistxattr)(int, char *, size_t) = NULL;
     if (!orig_flistxattr) orig_flistxattr = (ssize_t (*)(int, char *, size_t))dlsym(RTLD_NEXT, "flistxattr");
     ssize_t ret = orig_flistxattr ? orig_flistxattr(fd, list, size) : -1;
-    return size > 0 ? drop_selinux_xattr(list, ret) : ret;
+    if (size > 0) return drop_selinux_xattr(list, ret);
+    if (ret <= 0) return ret;
+    char *all = malloc((size_t)ret);
+    if (!all) return ret;
+    ssize_t got = orig_flistxattr(fd, all, (size_t)ret);
+    ssize_t out = (got > 0) ? drop_selinux_xattr(all, got) : ret;
+    free(all);
+    return out;
 }
 
 int setxattr(const char *path, const char *name, const void *value, size_t size, int flags) {
@@ -530,11 +525,15 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
     char obuf[PATH_MAX], nbuf[PATH_MAX];
     const char *rold = (oldpath && oldpath[0] == '/') ? rewrite_path(oldpath, obuf, sizeof(obuf)) : oldpath;
     const char *rnew = (newpath && newpath[0] == '/') ? rewrite_path(newpath, nbuf, sizeof(nbuf)) : newpath;
+    int saved_errno = errno;
     int ret = orig_linkat ? orig_linkat(olddirfd, rold, newdirfd, rnew, flags) : -1;
     if (ret != 0 && orig_linkat && refused_in_repaired_dir(newdirfd, rnew)) ret = orig_linkat(olddirfd, rold, newdirfd, rnew, flags);
     if (ret != 0 && (errno == EXDEV || errno == EPERM || errno == EACCES || errno == ENOTSUP || errno == ENOSYS)) {
         ret = cortex_emulate_hardlinkat(olddirfd, rold, newdirfd, rnew);
     }
+    // A link that was made leaves the caller's errno as it was: the copy is made after the kernel's
+    // refusal and a look at the new name, which left ENOENT after a successful link().
+    if (ret == 0) errno = saved_errno;
     return ret;
 }
 

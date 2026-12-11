@@ -19,6 +19,7 @@ static void cortex_fork_child(void) {
 
 static char g_real_exe[PATH_MAX] = {0};
 static int g_initialized = 0;
+static void present_process_name(void);
 
 static void init_cortex_hook(void) {
     if (g_initialized) return;
@@ -95,6 +96,7 @@ static void init_cortex_hook(void) {
             cortex_libc_setenv("GODEBUG", godebug_buf, 1);
         }
     }
+    present_process_name();
     g_initialized = 1;
 }
 
@@ -149,11 +151,12 @@ static ssize_t handle_proc_self_exe(char *buf, size_t bufsiz) {
     }
     init_cortex_hook();
     if (g_real_exe[0] == '\0') {
-        int fd = open("/proc/self/cmdline", O_RDONLY);
+        // The kernel's own command line (the one a program reads from /proc is presented: files.c)
+        int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/cmdline", O_RDONLY | O_CLOEXEC, 0);
         if (fd >= 0) {
             char cmdline[8192];
-            ssize_t n = read(fd, cmdline, sizeof(cmdline) - 1);
-            close(fd);
+            ssize_t n = (ssize_t)syscall(SYS_read, fd, cmdline, sizeof(cmdline) - 1);
+            syscall(SYS_close, fd);
             if (n > 0) {
                 cmdline[n] = '\0';
                 char *args[64] = {0};
@@ -204,48 +207,102 @@ static ssize_t handle_proc_self_exe(char *buf, size_t bufsiz) {
     return -1;
 }
 
+// The tokens of a command line as the kernel keeps it (NUL-separated strings): their number in
+// *count, and in the malloc'ed array *tokens pointers into cmdline. 0 when it is not one.
+static int split_command_line(char *cmdline, size_t len, const char ***tokens, int *count) {
+    *tokens = NULL;
+    *count = 0;
+    if (!cmdline || len == 0 || cmdline[len - 1] != '\0') return 0;
+    int n = 0;
+    for (size_t i = 0; i < len; i += strlen(cmdline + i) + 1) n++;
+    if (n <= 0) return 0;
+    const char **tok = malloc((size_t)n * sizeof(*tok));
+    if (!tok) return 0;
+    int k = 0;
+    for (size_t i = 0; i < len; i += strlen(cmdline + i) + 1) tok[k++] = cmdline + i;
+    *tokens = tok;
+    *count = n;
+    return 1;
+}
+
+// Whether the tokens are the command line of a program that was started through the dynamic linker
+// or the exec runner: the loader's options up to a bare "--", then the program and its arguments.
+// The kernel keeps that command line for the program and names the process after the loader, which
+// tells nothing of the program. 1 with the program's path in *program, its arguments in *args (their
+// number in *nargs) and the name it was started under in *argv0 (the value the hook's exec code gives
+// "--argv0"; NULL without one).
+static int loader_command_line(const char *const *tok, int count, const char **argv0, const char **program,
+                               const char *const **args, int *nargs) {
+    *argv0 = NULL;
+    *program = NULL;
+    *args = NULL;
+    *nargs = 0;
+    if (!tok || count < 3 || !tok[0]) return 0;
+    const char *base = strrchr(tok[0], '/');
+    base = base ? base + 1 : tok[0];
+    if (strncmp(base, "ld-musl", 7) != 0 && strncmp(base, "ld-linux", 8) != 0 &&
+        strncmp(base, "libcortex-exec", 14) != 0) {
+        return 0;
+    }
+    int k = -1;
+    for (int i = 1; i < count; i++) {
+        if (strcmp(tok[i], "--") == 0) {
+            k = i;
+            break;
+        }
+    }
+    if (k < 0 || k + 1 >= count) return 0;
+    for (int i = 1; i < k; i++) {
+        if (strcmp(tok[i], "--argv0") == 0 && i + 1 < k) *argv0 = tok[i + 1];
+        else if (strncmp(tok[i], "--argv0=", 8) == 0) *argv0 = tok[i] + 8;
+    }
+    *program = tok[k + 1];
+    *args = tok + k + 2;
+    *nargs = count - k - 2;
+    return 1;
+}
+
+// Names the process as the program it runs was started under. The kernel names it after the file it
+// started, which for a program of the rootfs is the dynamic linker (or the exec runner): every process
+// was "ld-musl-aarch64" to "ps", "top", "pgrep -x", "pidof" and "killall". Runs before the program,
+// so that a name a program sets itself wins. (The command line in /proc is presented the same way:
+// proc_cmdline_presented() in files.c.)
+static void present_process_name(void) {
+    char buf[8192];
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/cmdline", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return;
+    ssize_t n, total = 0;
+    while (total < (ssize_t)sizeof(buf) - 1 && (n = read(fd, buf + total, sizeof(buf) - 1 - total)) > 0) total += n;
+    syscall(SYS_close, fd);
+    if (total <= 0) return;
+    buf[total] = '\0';
+    const char **tok = NULL;
+    int count = 0;
+    const char *argv0, *program;
+    const char *const *args;
+    int nargs;
+    int loader = split_command_line(buf, (size_t)total, &tok, &count) &&
+                 loader_command_line(tok, count, &argv0, &program, &args, &nargs);
+    if (!loader || !program) {
+        free(tok);
+        return;
+    }
+    const char *name = (argv0 && argv0[0]) ? argv0 : program;
+    while (*name == '-') name++; // a login shell: "-bash"
+    const char *base = strrchr(name, '/');
+    name = base ? base + 1 : name;
+    char comm[16];
+    cortex_copy_cstr(comm, sizeof(comm), name);
+    syscall(SYS_prctl, PR_SET_NAME, (unsigned long)comm, 0, 0, 0);
+    free(tok);
+}
+
 static const char *rewrite_path(const char *path, char *buffer, size_t bufsize) {
     if (!path) return NULL;
     // Relative paths must NEVER be rewritten to rootfs root
     if (path[0] != '/') return path;
     init_cortex_hook();
     return rewrite_path_in_root(path, buffer, bufsize);
-}
-
-// Whether the rootfs keeps bin (pair CORTEX_USRMERGE_BIN) or sbin as a symlink into /usr, as
-// Ubuntu 26.04 does. Checked once per process with one readlink().
-static int rootfs_pair_is_merged(int pair) {
-    static int known[3] = { 0, -1, -1 };
-    if (known[pair] >= 0) return known[pair];
-    static ssize_t (*orig_readlink)(const char *, char *, size_t) = NULL;
-    if (!orig_readlink) orig_readlink = (ssize_t (*)(const char *, char *, size_t))dlsym(RTLD_NEXT, "readlink");
-    const char *dir = (pair == CORTEX_USRMERGE_BIN) ? "/bin" : "/sbin";
-    const char *usr_dir = (pair == CORTEX_USRMERGE_BIN) ? "usr/bin" : "usr/sbin";
-    char path[PATH_MAX];
-    char link[16];
-    size_t n = cortex_append(path, sizeof(path), 0, g_cortex_root, g_cortex_root_len);
-    cortex_append(path, sizeof(path), n, dir, strlen(dir));
-    int saved_errno = errno;
-    ssize_t len = orig_readlink ? orig_readlink(path, link, sizeof(link) - 1) : -1;
-    errno = saved_errno;
-    int merged = 0;
-    if (len > 0) {
-        link[len] = '\0';
-        size_t ulen = strlen(usr_dir);
-        merged = strncmp(link, usr_dir, ulen) == 0 && (link[ulen] == '\0' || (link[ulen] == '/' && link[ulen + 1] == '\0'));
-    }
-    known[pair] = merged;
-    return merged;
-}
-
-// The other spelling of a missing rootfs path under bin/sbin, or NULL when there is none or both
-// spellings reach the same directory (the retry could only fail again).
-static const char *usrmerge_retry_path(const char *target, char *alt, size_t altsz) {
-    const char *sub = get_rootfs_subpath(target);
-    if (!sub) return NULL;
-    int pair = usrmerge_alt_path(sub, alt, altsz);
-    if (pair == 0 || rootfs_pair_is_merged(pair)) return NULL;
-    return alt;
 }
 
 static const char *rewrite_unix_socket_path(const char *sun_path, char *out_buf, size_t out_size) {

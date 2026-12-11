@@ -628,6 +628,120 @@ keep:
     return fd;
 }
 
+// Whether pathname is the command line of a process: /proc/PID/cmdline (also of /proc/self and of
+// a thread, /proc/PID/task/TID/cmdline)
+static int is_proc_cmdline_path(const char *path) {
+    const char *rest = NULL;
+    if (proc_path_pid(path, &rest) <= 0) return 0;
+    if (strcmp(rest, "/cmdline") == 0) return 1;
+    if (strncmp(rest, "/task/", 6) == 0 && rest[6] >= '1' && rest[6] <= '9') {
+        const char *p = rest + 6;
+        while (*p >= '0' && *p <= '9') p++;
+        return strcmp(p, "/cmdline") == 0;
+    }
+    return 0;
+}
+
+// A read-only descriptor of the len bytes at data: a sealed memfd (where Android refuses to open a
+// memfd again (API 35), the memfd itself), close-on-exec when `cloexec`. -1 when there is none.
+static int proc_memory_fd(const char *name, const void *data, size_t len, int cloexec) {
+#ifdef __NR_memfd_create
+    int mfd = (int)syscall(__NR_memfd_create, name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (mfd >= 0) {
+        if (pwrite(mfd, data, len, 0) == (ssize_t)len) {
+            char self[64];
+            snprintf(self, sizeof(self), "/proc/self/fd/%d", mfd);
+            int ro = (int)syscall(SYS_openat, AT_FDCWD, self, O_RDONLY | (cloexec ? O_CLOEXEC : 0), 0);
+            if (ro >= 0) {
+                syscall(SYS_close, mfd);
+                return ro;
+            }
+            syscall(SYS_fcntl, mfd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL);
+            if (!cloexec) syscall(SYS_fcntl, mfd, F_SETFD, 0);
+            return mfd;
+        }
+        syscall(SYS_close, mfd);
+    }
+#else
+    (void)name;
+    (void)data;
+    (void)len;
+    (void)cloexec;
+#endif
+    return -1;
+}
+
+// An opened /proc/PID/cmdline, with the loader left out of it. A program of the rootfs was started
+// as "ld.so --preload ... --library-path ... --argv0 NAME -- PROGRAM ARGS...", and that is what the
+// kernel kept (the exec runner's own start is the same). What the program was started as is given
+// instead: NAME (else the program's name), then its arguments, each ended by a NUL — what "ps" and
+// "pgrep -f" read, and what a program asking for its own arguments expects. A command line that is
+// not a loader's is given as it is (Android's programs, static programs), as is one that cannot be
+// read or copied: fd itself then.
+static int proc_cmdline_presented(const char *pathname, int fd, int flags) {
+    if (fd < 0 || (flags & O_ACCMODE) != O_RDONLY || !is_proc_cmdline_path(pathname)) return fd;
+    int saved_errno = errno;
+    size_t cap = 8192, len = 0;
+    char *raw = malloc(cap);
+    if (!raw) {
+        errno = saved_errno;
+        return fd;
+    }
+    for (;;) {
+        ssize_t n = pread(fd, raw + len, cap - len, (off_t)len);
+        if (n < 0) goto keep;
+        if (n == 0) break;
+        len += (size_t)n;
+        if (len == cap) {
+            if (cap >= (4u << 20)) goto keep; // longer than a command line to rewrite whole
+            cap *= 2;
+            char *grown = realloc(raw, cap);
+            if (!grown) goto keep;
+            raw = grown;
+        }
+    }
+    {
+        const char **tok = NULL;
+        int count = 0;
+        const char *argv0, *program;
+        const char *const *args;
+        int nargs;
+        int loader = split_command_line(raw, len, &tok, &count) &&
+                     loader_command_line(tok, count, &argv0, &program, &args, &nargs);
+        if (!loader || !program) {
+            free(tok);
+            goto keep;
+        }
+        const char *name = (argv0 && argv0[0]) ? argv0 : program;
+        size_t total = strlen(name) + 1;
+        for (int i = 0; i < nargs; i++) total += strlen(args[i]) + 1;
+        char *out = malloc(total);
+        if (!out) {
+            free(tok);
+            goto keep;
+        }
+        size_t at = strlen(name) + 1;
+        memcpy(out, name, at);
+        for (int i = 0; i < nargs; i++) {
+            size_t l = strlen(args[i]) + 1;
+            memcpy(out + at, args[i], l);
+            at += l;
+        }
+        free(tok);
+        int ro = proc_memory_fd("cmdline", out, total, (flags & O_CLOEXEC) != 0);
+        free(out);
+        if (ro >= 0) {
+            syscall(SYS_close, fd);
+            errno = saved_errno;
+            return ro;
+        }
+    }
+keep:
+    free(raw);
+    errno = saved_errno;
+    return fd;
+}
+
 #ifndef O_TMPFILE
 #define O_TMPFILE (020000000 | 00200000)
 #endif
@@ -807,6 +921,7 @@ int open(const char *pathname, int flags, ...) {
         is_home = 0;
     }
     fd = proc_status_presented(pathname, fd, flags);
+    fd = proc_cmdline_presented(pathname, fd, flags);
     if (fd >= 0) home_fd_set(fd, is_home);
     return fd;
 }
@@ -849,10 +964,13 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
         fd = open_synthetic_proc_version(pathname, flags);
         is_home = 0;
     }
-    if (fd >= 0 && pathname && (pathname[0] == '/' ? strncmp(pathname, "/proc/", 6) == 0 : strstr(pathname, "status") != NULL)) {
+    if (fd >= 0 && pathname &&
+        (pathname[0] == '/' ? strncmp(pathname, "/proc/", 6) == 0
+                            : strstr(pathname, "status") != NULL || strstr(pathname, "cmdline") != NULL)) {
         char pbuf[PATH_MAX];
         const char *pp = proc_at_path(dirfd, pathname, pbuf, sizeof(pbuf));
         if (pp) fd = proc_status_presented(pp, fd, flags);
+        if (pp) fd = proc_cmdline_presented(pp, fd, flags);
     }
     if (fd >= 0) home_fd_set(fd, is_home);
     return fd;
@@ -996,8 +1114,10 @@ FILE *fopen(const char *pathname, const char *mode) {
     char buf[PATH_MAX];
     const char *target = rewrite_path(pathname, buf, sizeof(buf));
     int is_new = mode && (mode[0] == 'w' || mode[0] == 'a') && ids_records_new_files() && ow_name_is_new(AT_FDCWD, target);
-    if (mode && mode[0] == 'r' && !strchr(mode, '+') && is_proc_status_path(pathname)) {
-        // through open(), which gives the ids the process presents
+    if (mode && mode[0] == 'r' && !strchr(mode, '+') &&
+        (is_proc_status_path(pathname) || is_proc_cmdline_path(pathname))) {
+        // through open(), which gives the ids the process presents and the command line without
+        // the loader (proc_cmdline_presented): head(1) and other stdio users opened them here
         int sfd = open(pathname, O_RDONLY | (strchr(mode, 'e') ? O_CLOEXEC : 0));
         if (sfd < 0) return NULL;
         FILE *sf = fdopen(sfd, mode);
@@ -1238,11 +1358,6 @@ int stat(const char *pathname, struct stat *statbuf) {
     char buf[PATH_MAX];
     const char *target = rewrite_path(pathname, buf, sizeof(buf));
     int ret = orig_stat ? orig_stat(target, statbuf) : -1;
-    if (ret != 0 && errno == ENOENT) {
-        char alt[PATH_MAX];
-        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
-        if (retry) ret = orig_stat(retry, statbuf);
-    }
     if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
         fill_synthetic_proc_version_stat(pathname, statbuf);
         errno = 0;
@@ -1362,14 +1477,6 @@ int lstat(const char *pathname, struct stat *statbuf) {
     char buf[PATH_MAX];
     const char *target = rewrite_path(pathname, buf, sizeof(buf));
     int ret = orig_lstat ? orig_lstat(target, statbuf) : -1;
-    char alt[PATH_MAX];
-    if (ret != 0 && errno == ENOENT) {
-        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
-        if (retry) {
-            ret = orig_lstat(retry, statbuf);
-            if (ret == 0) target = retry;
-        }
-    }
     if (ret == 0 && statbuf && S_ISLNK(statbuf->st_mode) && g_cortex_root[0] != '\0' && target &&
         readlink_result_may_change((long long)statbuf->st_size)) {
         link_size_as_read(AT_FDCWD, pathname, target, statbuf);
@@ -1391,14 +1498,6 @@ int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
     char buf[PATH_MAX];
     const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
     int ret = orig_fstatat ? orig_fstatat(dirfd, target, statbuf, flags) : -1;
-    char alt[PATH_MAX];
-    if (ret != 0 && errno == ENOENT && pathname && pathname[0] == '/') {
-        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
-        if (retry) {
-            ret = orig_fstatat(dirfd, retry, statbuf, flags);
-            if (ret == 0) target = retry;
-        }
-    }
     if (ret == 0 && statbuf && (flags & AT_SYMLINK_NOFOLLOW) && S_ISLNK(statbuf->st_mode) && g_cortex_root[0] != '\0' && target &&
         readlink_result_may_change((long long)statbuf->st_size)) {
         link_size_as_read(dirfd, pathname, target, statbuf);

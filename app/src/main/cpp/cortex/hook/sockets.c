@@ -390,8 +390,13 @@ ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags,
 // noreturn failure hook here.
 extern void __chk_fail(void) __attribute__((__noreturn__));
 #if !defined(__GLIBC__)
+// What a fortify check ends with where the C library provides it: the message on the error output
+// and a core-dumping abort (SIGABRT). It was _exit(127), without a word: the status of a program
+// that is not there.
 void __chk_fail(void) {
-    _exit(127);
+    static const char msg[] = "*** buffer overflow detected ***: terminated\n";
+    (void)!syscall(SYS_write, 2, (unsigned long)msg, sizeof(msg) - 1, 0, 0, 0);
+    abort();
 }
 #endif
 ssize_t __recvfrom_chk(int sockfd, void *buf, size_t len, size_t buflen, int flags,

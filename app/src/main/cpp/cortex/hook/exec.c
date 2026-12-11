@@ -468,6 +468,15 @@ static int cortex_execve(const char *filename, char *const argv[], char *const e
             free(new_argv);
             return ret;
         }
+
+        // 3. A file that is no program (exec_not_a_program() in exec_probe.c)
+        if (!probe.is_elf) {
+            int not_a_program = exec_not_a_program(target, &probe);
+            if (not_a_program) {
+                errno = not_a_program;
+                return -1;
+            }
+        }
     } else {
         // Any binary outside CORTEX_ROOT is an Android host binary (e.g. /system/bin/su, /data/adb/...)
         char **sys_env = clean_env_for_system(envp);
@@ -750,6 +759,43 @@ int execle(const char *path, const char *arg0, ...) {
     return ret;
 }
 
+// execvp()/execvpe(): a name without a slash is looked for in the directories of PATH, each in its
+// turn (an empty entry is the working directory, as POSIX has it). A file that is there but may not
+// be started (EACCES) does not end the search: EACCES is the answer when nothing else is found.
+// With PATH unset, musl's default: /usr/local/bin:/bin:/usr/bin. No other directory is searched: a
+// name that is in none is ENOENT, as execvp() answers. (/usr/bin, /bin, /usr/sbin, /sbin and
+// /usr/local/bin used to be searched after PATH, so "PATH=/nonexistent sh -c ..." ran the shell.)
+// `path` is the PATH to search (execvpe() takes it from the environment it was given), or NULL.
+static int exec_in_path(const char *file, char *const argv[], char *const envp[], const char *path) {
+    if (!path) path = getenv("PATH");
+    if (!path) path = "/usr/local/bin:/bin:/usr/bin";
+    int refused = 0;
+    const char *p = path;
+    for (;;) {
+        const char *end = strchr(p, ':');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        char candidate[PATH_MAX];
+        candidate[0] = '\0';
+        if (len == 0) {
+            snprintf(candidate, sizeof(candidate), "%s", file);
+        } else if (len + 1 + strlen(file) < sizeof(candidate)) {
+            memcpy(candidate, p, len);
+            candidate[len] = '/';
+            strcpy(candidate + len + 1, file);
+        }
+        if (candidate[0]) {
+            execve(candidate, argv, envp);
+            if (errno == EACCES) refused = EACCES;
+            else if (errno != ENOENT && errno != ENOTDIR) return -1;
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    execve(file, argv, envp);
+    if (refused) errno = refused;
+    return -1;
+}
+
 int execvp(const char *file, char *const argv[]) {
     if (!file || !*file) {
         errno = ENOENT;
@@ -758,30 +804,7 @@ int execvp(const char *file, char *const argv[]) {
     if (strchr(file, '/')) {
         return execve(file, argv, environ);
     }
-    const char *path_env = getenv("PATH");
-    if (!path_env) path_env = "/usr/bin:/bin";
-    char path_copy[4096];
-    strncpy(path_copy, path_env, sizeof(path_copy) - 1);
-    path_copy[sizeof(path_copy) - 1] = '\0';
-    char *saveptr = NULL;
-    char *token = strtok_r(path_copy, ":", &saveptr);
-    while (token) {
-        char candidate[PATH_MAX];
-        snprintf(candidate, sizeof(candidate), "%s/%s", token, file);
-        if (access(candidate, F_OK) == 0) {
-            return execve(candidate, argv, environ);
-        }
-        token = strtok_r(NULL, ":", &saveptr);
-    }
-    const char *standard_paths[] = {"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin", NULL};
-    for (int i = 0; standard_paths[i] != NULL; i++) {
-        char candidate[PATH_MAX];
-        snprintf(candidate, sizeof(candidate), "%s/%s", standard_paths[i], file);
-        if (access(candidate, F_OK) == 0) {
-            return execve(candidate, argv, environ);
-        }
-    }
-    return execve(file, argv, environ);
+    return exec_in_path(file, argv, environ, NULL);
 }
 
 int execvpe(const char *file, char *const argv[], char *const envp[]) {
@@ -792,39 +815,16 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
     if (strchr(file, '/')) {
         return execve(file, argv, envp);
     }
-    const char *path_env = NULL;
+    const char *path = NULL;
     if (envp) {
         for (char *const *ep = envp; *ep; ep++) {
             if (strncmp(*ep, "PATH=", 5) == 0) {
-                path_env = *ep + 5;
+                path = *ep + 5;
                 break;
             }
         }
     }
-    if (!path_env) path_env = getenv("PATH");
-    if (!path_env) path_env = "/usr/bin:/bin";
-    char path_copy[4096];
-    strncpy(path_copy, path_env, sizeof(path_copy) - 1);
-    path_copy[sizeof(path_copy) - 1] = '\0';
-    char *saveptr = NULL;
-    char *token = strtok_r(path_copy, ":", &saveptr);
-    while (token) {
-        char candidate[PATH_MAX];
-        snprintf(candidate, sizeof(candidate), "%s/%s", token, file);
-        if (access(candidate, F_OK) == 0) {
-            return execve(candidate, argv, envp);
-        }
-        token = strtok_r(NULL, ":", &saveptr);
-    }
-    const char *standard_paths[] = {"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin", NULL};
-    for (int i = 0; standard_paths[i] != NULL; i++) {
-        char candidate[PATH_MAX];
-        snprintf(candidate, sizeof(candidate), "%s/%s", standard_paths[i], file);
-        if (access(candidate, F_OK) == 0) {
-            return execve(candidate, argv, envp);
-        }
-    }
-    return execve(file, argv, envp);
+    return exec_in_path(file, argv, envp, path);
 }
 
 typedef int (*orig_posix_spawn_f_type)(pid_t *, const char *, const posix_spawn_file_actions_t *,
@@ -991,6 +991,13 @@ static int cortex_posix_spawn(pid_t *pid, const char *path,
             free(new_argv);
         }
     } else {
+        if (in_root && !probe.is_elf) {
+            int not_a_program = exec_not_a_program(target, &probe);
+            if (not_a_program) {
+                free_modified_env(new_envp, orig_ep);
+                return not_a_program;
+            }
+        }
         const char *exec_path = target;
         int is_static_elf = (in_root && probe.is_elf && !probe.is_dynamic);
         if (is_static_elf) {
@@ -1000,11 +1007,16 @@ static int cortex_posix_spawn(pid_t *pid, const char *path,
         ret = run_posix_spawn(orig_posix_spawn, pid, exec_path, file_actions, attrp, argv, new_envp, is_static_elf);
     }
 
-    if (ret != 0) {
+    // The error is the caller's (ENOENT, EACCES, ...): a spawn that does not start the program has
+    // failed. It used to fall back to fork() and execve() here, without the file actions, and to
+    // answer 0 with a child of its own — which left with 127, so a program that is not there could
+    // not be told from one that exits 127. The fallback is for a C library without posix_spawn().
+    if (ret == ENOSYS && !real_posix_spawn()) {
         pid_t child = fork();
         if (child < 0) {
+            int e = errno;
             free_modified_env(new_envp, orig_ep);
-            return errno;
+            return e;
         } else if (child == 0) {
             execve(target, argv, new_envp);
             _exit(127);

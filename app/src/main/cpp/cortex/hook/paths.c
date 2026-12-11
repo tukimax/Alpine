@@ -224,9 +224,14 @@ static const char *rewrite_path_in_root(const char *path, char *buffer, size_t b
     return buffer;
 }
 
-// On ENOENT, stat()/lstat()/readlink() retry /usr/bin <-> /bin and /usr/sbin <-> /sbin, for
-// rootfs trees where bin and sbin are real directories. Returns 1 for the bin pair, 2 for the
-// sbin pair (with the other spelling in `alt`), 0 when `sub` is in neither.
+// The other spelling of a rootfs path under bin or sbin (/usr/bin <-> /bin and /usr/sbin <->
+// /sbin). On a rootfs where both are real directories (Alpine ships some programs in both) a
+// caller may name the one that is not there, and the program is then started from the other
+// (exec.c). Only execve() looks at the other spelling: a file that is not there answers ENOENT to
+// stat(), open() and every other call, as it does on the rootfs itself. It used to be answered as
+// existing by stat()/lstat()/readlink() only, so "test -e" and "ls" found files that open() then
+// could not, and a PATH search gave a path that was not there. Returns 1 for the bin pair, 2 for
+// the sbin pair (with the other spelling in `alt`), 0 when `sub` is in neither.
 #define CORTEX_USRMERGE_BIN 1
 #define CORTEX_USRMERGE_SBIN 2
 static int usrmerge_alt_path(const char *sub, char *alt, size_t altsz) {
