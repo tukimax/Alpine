@@ -124,16 +124,23 @@ hook=app/src/main/assets/cortex/libcortex-hook-musl-arm64.so
 runner=app/src/main/jniLibs/arm64-v8a/libcortex-exec.so
 
 # Guest hook: ordinary musl shared object, loaded by Alpine's ld-musl.
+# -Wl,-Bsymbolic-functions (upstream since v1.29.4.1): the hook's calls to its
+# own functions go straight there, not through the dynamic linker's table, on
+# the hot path of every path call and of every program start.
 "$CC" -std=gnu11 -shared -fPIC -O2 \
     -fno-delete-null-pointer-checks -static-libgcc \
-    -Wl,-z,max-page-size=16384 \
+    -Wl,-z,max-page-size=16384 -Wl,-Bsymbolic-functions \
     -o "$hook" \
     app/src/main/cpp/cortex/cortex-hook.c -ldl
 
 # Runner: freestanding ET_DYN with _start and no interpreter, exactly like the
 # upstream cortex-exec. The app executes it from nativeLibraryDir, which is
 # allowed under Android 10+ W^X.
+# -mgeneral-regs-only (upstream's CMakeLists.txt): the code a static program's
+# execve calls are sent to (exec_sites.h) keeps only the general registers of
+# the program, so cx_exec_handler must not use the vector ones.
 "$CC" -std=gnu11 -shared -fPIC -O2 \
+    -mgeneral-regs-only \
     -ffreestanding -fno-builtin -fno-stack-protector \
     -fno-unwind-tables -fno-asynchronous-unwind-tables -fvisibility=hidden \
     -nostdlib -Wl,-e,_start -Wl,-Bsymbolic -Wl,--no-undefined \
@@ -144,7 +151,7 @@ runner=app/src/main/jniLibs/arm64-v8a/libcortex-exec.so
 # Bootlin's musl libc.so has no SONAME, so the linker records NEEDED=libc.so.
 # Alpine's libc is the loader with SONAME libc.musl-aarch64.so.1; matching it
 # avoids loading a second libc from /usr/lib/libc.so at runtime.
-if command -v readelf >/dev/null 2>&1 && readelf -d "$hook" | grep -q 'Shared library: \[libc\.so\]'; then
+if command -v readelf >/dev/null 2>&1 && [ "$(readelf -d "$hook" | grep -c 'Shared library: \[libc\.so\]')" != 0 ]; then
     if ! command -v patchelf >/dev/null 2>&1; then
         echo "build-cortex-musl: patchelf is required to retarget libc.so" >&2
         exit 1
@@ -155,23 +162,27 @@ fi
 chmod 0644 "$hook"
 chmod 0755 "$runner"
 
+# grep without -q in these pipes: with "set -o pipefail", a grep -q that has its answer closes
+# the pipe while readelf still writes, readelf ends with SIGPIPE, and the check fails by chance
 if command -v readelf >/dev/null 2>&1; then
-    readelf -h "$runner" | grep -q 'AArch64'
-    if readelf -d "$runner" | grep -q '(NEEDED)'; then
+    readelf -h "$runner" | grep 'AArch64' >/dev/null
+    if readelf -d "$runner" | grep '(NEEDED)' >/dev/null; then
         echo "build-cortex-musl: runner has a DT_NEEDED entry" >&2
         exit 1
     fi
-    readelf -d "$hook" | grep -q 'libc.musl-aarch64.so.1'
-    if readelf -d "$hook" | grep '(NEEDED)' | grep -vq 'libc.musl-aarch64.so.1'; then
+    readelf -d "$hook" | grep 'libc.musl-aarch64.so.1' >/dev/null
+    if readelf -d "$hook" | grep '(NEEDED)' | grep -v 'libc.musl-aarch64.so.1' >/dev/null; then
         echo "build-cortex-musl: hook has unexpected DT_NEEDED entries:" >&2
         readelf -d "$hook" | grep '(NEEDED)' >&2
         exit 1
     fi
-    if readelf -V "$hook" 2>/dev/null | grep -q 'GLIBC_'; then
+    if readelf -V "$hook" 2>/dev/null | grep 'GLIBC_' >/dev/null; then
         echo "build-cortex-musl: hook still requires glibc symbol versions" >&2
         exit 1
     fi
-    if ! readelf -lW "$hook" | grep -q '0x4000'; then
+    # every LOAD segment ends with the alignment 0x4000 in the Align column of its line
+    if [ "$(readelf -lW "$hook" | grep -E '^  LOAD ' | grep -c -v -E ' 0x4000$')" != 0 ] ||
+       [ "$(readelf -lW "$hook" | grep -c -E '^  LOAD ')" = 0 ]; then
         echo "build-cortex-musl: hook LOAD segments are not 16 KB aligned" >&2
         exit 1
     fi

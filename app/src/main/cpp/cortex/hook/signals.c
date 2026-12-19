@@ -4,6 +4,7 @@
 // The SIGSYS handler for system calls Android's seccomp filter blocks, and the signal hooks that
 // keep programs from replacing or blocking it.
 
+
 #ifndef SYS_SECCOMP
 #define SYS_SECCOMP 1
 #endif
@@ -137,152 +138,17 @@ __attribute__((constructor(101))) static void install_sigsys_handler(void) {
     real_sig(SIGSYS, &sa, NULL);
 }
 
-#ifndef SIGTRAP
-#define SIGTRAP 5
-#endif
-
-// The raw system call a "brk #CORTEX_BUN_BRK_IMM" site asks for (bun_syscalls.c): the "mov x8, #nr"
-// before it ran, so x8 holds the number, and the call goes to the kernel with its path arguments
-// mapped into the rootfs. The wrapper code after the site sees the plain result in x0.
-static long (*cortex_trap_syscall)(long, unsigned long, unsigned long, unsigned long,
-                                   unsigned long, unsigned long, unsigned long) = NULL;
-
-// The trap sites only exist in a bun binary's file, and only a process that started one has them
-// mapped: the CORTEX_BUN marker the exec code adds for a bun binary (exec.c bun_real_env()).
-static int trap_mode_active(void) {
-    static int trap = -1;
-    int v = __atomic_load_n(&trap, __ATOMIC_RELAXED);
-    if (v < 0) {
-        static char *(*real_getenv)(const char *) = NULL;
-        if (!real_getenv) real_getenv = (char *(*)(const char *))dlsym(RTLD_NEXT, "getenv");
-        const char *e = real_getenv ? real_getenv("CORTEX_BUN") : NULL;
-        v = (e && e[0] != '\0') ? 1 : 0;
-        __atomic_store_n(&trap, v, __ATOMIC_RELAXED);
-    }
-    return v;
-}
-
-// Which argument carries the path of a trapped call, and the second one for the calls with two
-// (renameat, renameat2, linkat). 0: no path (the site was not written by bun_syscalls.c); 2: the
-// symlinkat calls, whose target is data (only the link, a2, is one).
-static int trap_path_args(long nr, int *second) {
-    *second = 0;
-    switch (nr) {
-    case 48: case 56: case 79: case 53: case 437: // faccessat openat fstatat fchmodat openat2
-    case 78: case 291: case 34: case 35: case 33: case 88: // readlinkat statx mkdirat unlinkat mknodat utimensat
-        return 1;
-    case 38: case 276: case 37: // renameat renameat2 linkat: a1 and a3
-        *second = 3;
-        return 1;
-    case 36: // symlinkat: only the link (a2) is a path
-        return 2;
-    default:
-        return 0;
-    }
-}
-
-// Whether pc-4 is a plausible system-call site: within a few instructions before the trap a
-// "mov x8, ..." loaded the number. A bun binary's own brk instructions are never at such a site,
-// and its trap sites always keep the mov in the same page.
-static int trap_site_plausible(uint64_t pc) {
-    uint64_t lo = pc & ~(uint64_t)0xfff;
-    for (int i = 1; i <= 16 && pc - 4 * (uint64_t)i >= lo; i++) {
-        uint32_t insn = 0;
-        memcpy(&insn, (const void *)(pc - 4 * (uint64_t)i), sizeof(insn));
-        if ((insn & 0x7fe0001f) == 0x52800008u) return 1; // movz x8/w8, #nr
-        if ((insn & 0xffe0ffe0) == 0xaa0003e8u) return 1; // mov x8, xM
-        if ((insn & 0xffe0ffe0) == 0x2a0003e8u) return 1; // mov w8, wM
-        if ((insn & 0xffe0001f) == 0xd4000001u) return 0; // another svc: not this site
-        if ((insn & 0x7c000000) == 0x14000000u) return 0; // b, bl
-        if ((insn & 0x7e000000) == 0x34000000u) return 0; // b.cond
-    }
-    return 0;
-}
-
-static void cortex_sigtrap_handler(int sig, siginfo_t *info, void *ctx) {
-    if (!ctx || !info || info->si_code != 1 /* TRAP_BRKPT */ || !cortex_trap_syscall) goto forward;
-    {
-        ucontext_t *uctx = (ucontext_t *)ctx;
-        uint64_t pc = uctx->uc_mcontext.pc;
-        uint32_t insn = 0;
-        memcpy(&insn, (const void *)pc, sizeof(insn));
-        if ((insn & 0xffe0001f) != 0xd4200000u || ((insn >> 5) & 0xffff) != CORTEX_BUN_BRK_IMM ||
-            !trap_site_plausible(pc)) goto forward;
-        long nr = (long)uctx->uc_mcontext.regs[8];
-        int second = 0;
-        int path_arg = trap_path_args(nr, &second);
-        // nr 80 (fstat) carries no path, but an older hook build patched its sites believing it
-        // was fchmodat (aarch64's fchmodat is 53): a binary already patched that way runs through
-        // these traps, so answer them with the plain call rather than raising a real SIGTRAP in
-        // the program. The path loop below then skips it (path_arg 0) and the call goes raw.
-        if (path_arg == 0 && nr != 80) goto forward;
-        unsigned long a[6];
-        for (int i = 0; i < 6; i++) a[i] = (unsigned long)uctx->uc_mcontext.regs[i];
-        char buf[PATH_MAX];
-        for (int k = 0; k < 2; k++) {
-            int idx = k == 0 ? path_arg : second;
-            if (idx <= 0 || idx > 5 || a[idx] == 0) continue;
-            const char *p = (const char *)a[idx];
-            if (p[0] == '/' && g_cortex_root_len > 0) {
-                a[idx] = (unsigned long)rewrite_path_in_root(p, buf + (k ? PATH_MAX / 2 : 0), PATH_MAX / 2);
-            }
-        }
-        int saved_errno = errno;
-        long r = cortex_trap_syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
-        // cortex_trap_syscall is libc's syscall(), which reports a failure as -1 with errno set;
-        // the "svc #0" this trap replaced returned the kernel's own -errno in x0, and the code
-        // after the site reads that. Without this, a missing file (ENOENT) looked like -1/-EPERM
-        // to bun, so its first run could not create its own config files.
-        if (r == -1) r = -errno;
-        errno = saved_errno;
-        uctx->uc_mcontext.regs[0] = (uint64_t)r;
-        uctx->uc_mcontext.pc = pc + 4;
-        return;
-    }
-forward:
-    {
-        // Not a patched site: the program's own trap, as it would end without the hook.
-        int (*real_sig)(int, const struct sigaction *, struct sigaction *) = get_real_sigaction();
-        if (real_sig) {
-            struct sigaction sa_dfl;
-            memset(&sa_dfl, 0, sizeof(sa_dfl));
-            sa_dfl.sa_handler = SIG_DFL;
-            sigemptyset(&sa_dfl.sa_mask);
-            real_sig(sig, &sa_dfl, NULL);
-        }
-        raise(sig);
-    }
-}
-
-__attribute__((constructor(101))) static void install_sigtrap_handler(void) {
-    if (!trap_mode_active()) return;
-    int (*real_sig)(int, const struct sigaction *, struct sigaction *) = get_real_sigaction();
-    if (!real_sig) return;
-    if (!cortex_trap_syscall) {
-        cortex_trap_syscall = (long (*)(long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long))dlsym(RTLD_NEXT, "syscall");
-    }
-    if (!cortex_trap_syscall) return;
-
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_sigaction = cortex_sigtrap_handler;
-    sa.sa_flags = SA_SIGINFO | SA_RESTART;
-    sigemptyset(&sa.sa_mask);
-    real_sig(SIGTRAP, &sa, NULL);
-}
-
 int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
     int (*real_sig)(int, const struct sigaction *, struct sigaction *) = get_real_sigaction();
     if (!real_sig) return -1;
 
-    if (signum == SIGSYS || (signum == SIGTRAP && trap_mode_active())) {
-        void *ours = signum == SIGSYS ? (void *)cortex_sigsys_handler : (void *)cortex_sigtrap_handler;
-        if (act && act->sa_sigaction == ours) {
+    if (signum == SIGSYS) {
+        if (act && act->sa_sigaction == cortex_sigsys_handler) {
             return real_sig(signum, act, oldact);
         }
         if (oldact) {
             memset(oldact, 0, sizeof(*oldact));
-            oldact->sa_sigaction = ours;
+            oldact->sa_sigaction = cortex_sigsys_handler;
             oldact->sa_flags = SA_SIGINFO | SA_RESTART;
         }
         return 0;
@@ -297,9 +163,6 @@ sighandler_t signal(int signum, sighandler_t handler) {
     if (signum == SIGSYS) {
         return (sighandler_t)cortex_sigsys_handler;
     }
-    if (signum == SIGTRAP && trap_mode_active()) {
-        return (sighandler_t)cortex_sigtrap_handler;
-    }
     return orig_signal ? orig_signal(signum, handler) : NULL;
 }
 
@@ -309,7 +172,6 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
     if (set && (how == SIG_BLOCK || how == SIG_SETMASK)) {
         sigset_t mod_set = *set;
         sigdelset(&mod_set, SIGSYS);
-        if (trap_mode_active()) sigdelset(&mod_set, SIGTRAP);
         return orig_sigprocmask ? orig_sigprocmask(how, &mod_set, oldset) : 0;
     }
     return orig_sigprocmask ? orig_sigprocmask(how, set, oldset) : 0;
@@ -321,8 +183,9 @@ int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {
     if (set && (how == SIG_BLOCK || how == SIG_SETMASK)) {
         sigset_t mod_set = *set;
         sigdelset(&mod_set, SIGSYS);
-        if (trap_mode_active()) sigdelset(&mod_set, SIGTRAP);
         return orig_pthread_sigmask ? orig_pthread_sigmask(how, &mod_set, oldset) : 0;
     }
     return orig_pthread_sigmask ? orig_pthread_sigmask(how, set, oldset) : 0;
 }
+
+

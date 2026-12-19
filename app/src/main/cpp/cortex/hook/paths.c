@@ -11,13 +11,6 @@
 static char g_cortex_root[PATH_MAX] = {0};
 static size_t g_cortex_root_len = 0;
 
-// Whether this process is a bun binary: the exec code sets the CORTEX_BUN marker for it (exec.c
-// bun_real_env()). Its raw path-carrying system calls are mapped by the call sites patched in its
-// file (bun_syscalls.c), so the /proc/self/fd/N links it reads can answer the guest paths its user
-// interface shows; for every other program they stay real, as its raw calls need them. Set by
-// init_cortex_hook() in setup.c.
-int g_bun_program = 0;
-
 static size_t cortex_append(char *out, size_t outsz, size_t used, const char *s, size_t len);
 
 // The other spelling of the rootfs's path. Android reaches an app's data directory as both
@@ -106,13 +99,26 @@ static size_t cortex_copy_cstr(char *out, size_t outsz, const char *src) {
     return len;
 }
 
+// Whether s starts with the n characters of lit (a short literal), as strncmp(s, lit, n) == 0.
+// Inline: these checks run in every call that takes a path, mostly against paths that differ in
+// their first characters, where a call into libc's strncmp() cost more than the comparison. It
+// stops at the first difference, so a shorter s (its '\0' differs) is never read past.
+static inline __attribute__((always_inline)) int cortex_has_prefix(const char *s, const char *lit, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] != lit[i]) return 0;
+    }
+    return 1;
+}
+
 static inline int is_path_prefix(const char *path, const char *prefix, size_t prefix_len) {
-    if (strncmp(path, prefix, prefix_len) != 0) return 0;
+    if (!cortex_has_prefix(path, prefix, prefix_len)) return 0;
     return path[prefix_len] == '/' || path[prefix_len] == '\0';
 }
 
 static inline const char *get_rootfs_subpath(const char *target) {
     if (!target || g_cortex_root_len == 0) return NULL;
+    // The rootfs is an absolute path: a target that differs in its first two characters cannot be in it
+    if (g_cortex_root_len >= 2 && (target[0] != g_cortex_root[0] || target[1] != g_cortex_root[1])) return NULL;
     if (strncmp(target, g_cortex_root, g_cortex_root_len) == 0 &&
         (target[g_cortex_root_len] == '/' || target[g_cortex_root_len] == '\0')) {
         return target + g_cortex_root_len;
@@ -143,8 +149,8 @@ static int is_android_host_path(const char *path) {
 
 // A path the kernel refuses with ENAMETOOLONG, for a guest path whose rootfs path does not fit in
 // the caller's buffer. Cutting it short instead (as before) named another file: unlink() of a long
-// path that did not exist removed a file whose name began the same, and a write overwrote one. Its
-// one component is longer than NAME_MAX, so a copy cut to any length past 256 is refused too.
+// path that did not exist removed a file whose name began the same, and a write overwrote one. Its one
+// component is longer than NAME_MAX, so a copy cut to any length past 256 is refused too.
 static char g_too_long_path[PATH_MAX + 64];
 static pthread_once_t g_too_long_once = PTHREAD_ONCE_INIT;
 
@@ -159,12 +165,59 @@ static const char *cortex_too_long_path(void) {
     return g_too_long_path;
 }
 
+static void normalize_path(char *path);
+
+// Whether the ".." of the absolute path p go above "/" (counted by name: "/..", "/usr/../.."). The
+// kernel would take them above the rootfs once the rootfs is put in front, to the app's own files and
+// beyond: `ls /..` listed the app's data directory and `rm -rf /usr/../..` would have deleted it.
+static int path_climbs_above_root(const char *p) {
+    int depth = 0;
+    const char *c = p;
+    while (*c) {
+        while (*c == '/') c++;
+        if (!*c) break;
+        const char *e = c;
+        while (*e && *e != '/') e++;
+        size_t n = (size_t)(e - c);
+        if (n == 2 && c[0] == '.' && c[1] == '.') {
+            if (--depth < 0) return 1;
+        } else if (!(n == 1 && c[0] == '.')) {
+            depth++;
+        }
+        c = e;
+    }
+    return 0;
+}
+
+static const char *rewrite_path_in_root_checked(const char *path, char *buffer, size_t bufsize);
+
 // Maps an absolute guest path into the rootfs. Returns `path` (possibly advanced past
 // redundant leading "/" and "/." components) when it needs no change, else `buffer`, or a path
 // the kernel refuses (cortex_too_long_path()) when the rootfs path would not fit in `buffer`.
 static const char *rewrite_path_in_root(const char *path, char *buffer, size_t bufsize) {
     if (!path) return NULL;
     if (path[0] != '/' || g_cortex_root_len == 0) return path;
+    if (strstr(path, "..") && path_climbs_above_root(path)) {
+        // As at the real root, ".." of "/" is "/": the path is made without them, by name. Only such
+        // a path: in any other the kernel follows the ".." itself, through links as it should.
+        size_t len = strlen(path);
+        if (len >= PATH_MAX) return cortex_too_long_path();
+        char tmp[PATH_MAX];
+        memcpy(tmp, path, len + 1);
+        normalize_path(tmp);
+        const char *r = rewrite_path_in_root_checked(tmp, buffer, bufsize);
+        if (r == tmp) {
+            size_t n = strlen(tmp);
+            if (n >= bufsize) return cortex_too_long_path();
+            memcpy(buffer, tmp, n + 1);
+            return buffer;
+        }
+        return r;
+    }
+    return rewrite_path_in_root_checked(path, buffer, bufsize);
+}
+
+static const char *rewrite_path_in_root_checked(const char *path, char *buffer, size_t bufsize) {
 
     // Strip multiple redundant leading slashes: //foo -> /foo
     while (path[0] == '/' && path[1] == '/') {
@@ -193,8 +246,7 @@ static const char *rewrite_path_in_root(const char *path, char *buffer, size_t b
         return path;
     }
     // Inside it, spelled the other way (/data/data/PKG for /data/user/0/PKG): CORTEX_ROOT's spelling
-    if (path[1] == 'd' && g_cortex_root_alias_len > 0 &&
-        strncmp(path, g_cortex_root_alias, g_cortex_root_alias_len) == 0 &&
+    if (path[1] == 'd' && g_cortex_root_alias_len > 0 && strncmp(path, g_cortex_root_alias, g_cortex_root_alias_len) == 0 &&
         (path[g_cortex_root_alias_len] == '/' || path[g_cortex_root_alias_len] == '\0') &&
         g_cortex_root_len + strlen(path + g_cortex_root_alias_len) >= bufsize) {
         return cortex_too_long_path();
@@ -204,7 +256,7 @@ static const char *rewrite_path_in_root(const char *path, char *buffer, size_t b
     }
 
     // POSIX shared memory (/dev/shm) redirection to Cortex rootfs tmp/shm
-    if (strncmp(path, "/dev/shm", 8) == 0 && (path[8] == '/' || path[8] == '\0')) {
+    if (path[1] == 'd' && cortex_has_prefix(path, "/dev/shm", 8) && (path[8] == '/' || path[8] == '\0')) {
         if (g_cortex_root_len + 8 + strlen(path + 8) >= bufsize) return cortex_too_long_path();
         size_t n = cortex_append(buffer, bufsize, 0, g_cortex_root, g_cortex_root_len);
         n = cortex_append(buffer, bufsize, n, "/tmp/shm", 8);
@@ -218,9 +270,10 @@ static const char *rewrite_path_in_root(const char *path, char *buffer, size_t b
     }
 
     // Any other absolute path belongs to Cortex rootfs (/boot, /media, /etc, /usr, ...)
-    if (g_cortex_root_len + strlen(path) >= bufsize) return cortex_too_long_path();
+    size_t path_len = strlen(path);
+    if (g_cortex_root_len + path_len >= bufsize) return cortex_too_long_path();
     size_t n = cortex_append(buffer, bufsize, 0, g_cortex_root, g_cortex_root_len);
-    cortex_append(buffer, bufsize, n, path, strlen(path));
+    cortex_append(buffer, bufsize, n, path, path_len);
     return buffer;
 }
 
@@ -238,13 +291,13 @@ static int usrmerge_alt_path(const char *sub, char *alt, size_t altsz) {
     const char *dir;
     const char *rest;
     int pair;
-    if (strncmp(sub, "/usr/bin/", 9) == 0) {
+    if (cortex_has_prefix(sub, "/usr/bin/", 9)) {
         dir = "/bin/"; rest = sub + 9; pair = CORTEX_USRMERGE_BIN;
-    } else if (strncmp(sub, "/bin/", 5) == 0) {
+    } else if (cortex_has_prefix(sub, "/bin/", 5)) {
         dir = "/usr/bin/"; rest = sub + 5; pair = CORTEX_USRMERGE_BIN;
-    } else if (strncmp(sub, "/usr/sbin/", 10) == 0) {
+    } else if (cortex_has_prefix(sub, "/usr/sbin/", 10)) {
         dir = "/sbin/"; rest = sub + 10; pair = CORTEX_USRMERGE_SBIN;
-    } else if (strncmp(sub, "/sbin/", 6) == 0) {
+    } else if (cortex_has_prefix(sub, "/sbin/", 6)) {
         dir = "/usr/sbin/"; rest = sub + 6; pair = CORTEX_USRMERGE_SBIN;
     } else {
         return 0;
@@ -260,14 +313,126 @@ static int usrmerge_alt_path(const char *sub, char *alt, size_t altsz) {
 // only then, to report its rewritten length; the links of /usr/lib (libssl.so.3 -> libssl.so.3.0.0
 // and the like, 15 to 18 characters) are not read a second time.
 static int readlink_result_may_change(long long target_len) {
-    return g_cortex_root_len > 0 && target_len >= (long long)g_cortex_root_len;
+    // the shorter spelling of the rootfs counts as well (/data/data/PKG is two shorter than
+    // /data/user/0/PKG: a link to it of a length between the two kept its prefix in lstat())
+    size_t shortest = g_cortex_root_len;
+    if (g_cortex_root_alias_len > 0 && g_cortex_root_alias_len < shortest) shortest = g_cortex_root_alias_len;
+    return shortest > 0 && target_len >= (long long)shortest;
+}
+
+static void normalize_path(char *path) {
+    if (!path || !*path) return;
+    int is_abs = (path[0] == '/');
+    char *stack[512];
+    int top = 0;
+
+    char tmp[4096];
+    strncpy(tmp, path, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = '\0';
+
+    char *saveptr = NULL;
+    char *tok = strtok_r(tmp, "/", &saveptr);
+    while (tok) {
+        if (strcmp(tok, ".") == 0) {
+            // ignore
+        } else if (strcmp(tok, "..") == 0) {
+            if (top > 0) top--;
+        } else {
+            if (top < 512) stack[top++] = tok;
+        }
+        tok = strtok_r(NULL, "/", &saveptr);
+    }
+
+    char *dst = path;
+    if (is_abs) *dst++ = '/';
+    for (int i = 0; i < top; i++) {
+        size_t len = strlen(stack[i]);
+        memcpy(dst, stack[i], len);
+        dst += len;
+        if (i + 1 < top) *dst++ = '/';
+    }
+    if (dst == path && is_abs) *dst++ = '/';
+    *dst = '\0';
+}
+
+// Whether this program was made with Bun (bun itself, and the single executables of opencode, Kilo,
+// Claude Code...). Bun opens files and directories with system calls of its own, which the hook does
+// not see, while it asks the C library (and so the hook) for the working directory: "/home/cortex",
+// the path the hook shows for $CORTEX_ROOT/home/cortex, is a directory that does not exist for those
+// calls ("LocationNotFoundError: Location not found: /home" in opencode 2). Such a program is given
+// the real path of its working directory instead, which exists for both. Bun's programs are known by
+// the versions of the symbols they export, "BUN_1.2" and the like, in the program's own dynamic
+// section (in memory, no file is read). The answer is found once per process.
+#include <link.h>
+static int bun_program_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    int *found = (int *)data;
+    const ElfW(Dyn) *dyn = NULL;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        // The type is the first field of an entry. It is not read by its name: <resolv.h> defines
+        // p_type as a name of its own (__p_type), which renames the field when <elf.h> comes later.
+        uint32_t type;
+        memcpy(&type, &info->dlpi_phdr[i], sizeof(type));
+        if (type == PT_DYNAMIC) {
+            dyn = (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) return 1;
+    uintptr_t strtab = 0, verdef = 0;
+    size_t verdefnum = 0;
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
+        if (d->d_tag == DT_STRTAB) strtab = d->d_un.d_ptr;
+        else if (d->d_tag == DT_VERDEF) verdef = d->d_un.d_ptr;
+        else if (d->d_tag == DT_VERDEFNUM) verdefnum = d->d_un.d_val;
+    }
+    if (!strtab || !verdef || verdefnum == 0 || verdefnum > 64) return 1;
+    // ld.so relocates these entries of the dynamic section in place, but not on every architecture
+    if (strtab < info->dlpi_addr) strtab += info->dlpi_addr;
+    if (verdef < info->dlpi_addr) verdef += info->dlpi_addr;
+    const char *vd = (const char *)verdef;
+    for (size_t i = 0; i < verdefnum; i++) {
+        const ElfW(Verdef) *v = (const ElfW(Verdef) *)vd;
+        if (v->vd_version != 1) break;
+        if (v->vd_cnt > 0) {
+            const ElfW(Verdaux) *a = (const ElfW(Verdaux) *)(vd + v->vd_aux);
+            const char *name = (const char *)strtab + a->vda_name;
+            if (name[0] == 'B' && name[1] == 'U' && name[2] == 'N' && name[3] == '_') {
+                *found = 1;
+                break;
+            }
+        }
+        if (v->vd_next == 0) break;
+        vd += v->vd_next;
+    }
+    return 1; // the first object is the program; the libraries do not matter
+}
+
+static int cortex_is_bun_program(void) {
+    static int cached = -1;
+    int c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (c >= 0) return c;
+    int found = 0;
+    dl_iterate_phdr(bun_program_cb, &found);
+    __atomic_store_n(&cached, found, __ATOMIC_RELAXED);
+    return found;
+}
+
+// Set when the system calls of a program made with Bun were made to map paths as the hook does
+// (bun_syscalls.c): the program then sees the paths of the rootfs as every other program does.
+static int g_bun_syscalls_mapped = 0;
+
+// Whether this program is given real paths: one made with Bun whose own calls do not map them
+static int cortex_bun_real_paths(void) {
+    return !__atomic_load_n(&g_bun_syscalls_mapped, __ATOMIC_RELAXED) && cortex_is_bun_program();
 }
 
 // /proc/self/fd/N, /proc/thread-self/fd/N and /proc/PID/fd/N: the real path of an open file. A program
 // that finds a path this way (Bun and Zig programs do: their realpath() is an open and a readlink of
 // this) goes on with system calls of its own, which the hook does not see, so a path inside the rootfs
 // has to keep its real beginning there: "/home" for $CORTEX_ROOT/home is a path that does not exist
-// for them ("ENOENT, realpath '/home'" in Kilo). It is what getcwd() answers, too.
+// for them ("ENOENT, realpath '/home'" in Kilo). It is what getcwd() answers, too. Not in a program
+// made with Bun whose calls were made to map paths (bun_syscalls.c): it gets the paths of the rootfs.
 static int is_proc_fd_link(const char *path) {
     if (!path || strncmp(path, "/proc/", 6) != 0) return 0;
     const char *p = path + 6;
@@ -281,8 +446,12 @@ static int is_proc_fd_link(const char *path) {
         if (*p != '/') return 0;
         p++;
     }
+    // cwd, the working directory, in a program made with Bun (see cortex_bun_real_paths())
+    if (strcmp(p, "cwd") == 0) return cortex_bun_real_paths();
     // fd/N and nothing after it: a path beneath the link goes through it to somewhere else
     if (strncmp(p, "fd/", 3) != 0) return 0;
+    // A program made with Bun whose calls map paths sees them as the rest of the system does
+    if (__atomic_load_n(&g_bun_syscalls_mapped, __ATOMIC_RELAXED)) return 0;
     p += 3;
     if (*p < '0' || *p > '9') return 0;
     while (*p >= '0' && *p <= '9') p++;
@@ -293,10 +462,9 @@ static ssize_t postprocess_readlink(const char *linkpath, char *buf, ssize_t ret
     if (ret <= 0) return ret;
 
     // Strip g_cortex_root if target starts with it. The links of /proc/self/fd/N stay real for
-    // programs whose raw system calls go on with the path (see above); a bun binary's are mapped
-    // at the call sites, so its links answer the guest path.
-    int strip = g_bun_program != 0 || !is_proc_fd_link(linkpath);
-    if (g_cortex_root_len > 0 && strip) {
+    // programs whose raw system calls go on with the path (is_proc_fd_link() above); in one made
+    // with Bun whose calls were made to map them they answer the guest path.
+    if (g_cortex_root_len > 0 && !is_proc_fd_link(linkpath)) {
         size_t rlen = g_cortex_root_len;
         const char *prefix = g_cortex_root;
         // the other spelling of the rootfs (/data/data/PKG for /data/user/0/PKG) is stripped as well
@@ -372,15 +540,45 @@ static int lib_dir_list_has(const char *list, const char *dir, size_t dir_len) {
 // caller's LD_LIBRARY_PATH is usually this very list, and ld.so spends time on every directory of
 // the list it is given, in every program that is started, and tries it again for each library that
 // is not found. Returns the new length.
-static size_t append_rootfs_lib_dirs_missing_from(char *out, size_t outsz, size_t used, int separate, const char *have) {
-    for (size_t i = 0; i < sizeof(k_rootfs_lib_dirs) / sizeof(k_rootfs_lib_dirs[0]); i++) {
-        size_t dir_len = strlen(k_rootfs_lib_dirs[i]);
-        if (have && have[0] != '\0') {
-            char full[PATH_MAX];
-            size_t n = cortex_append(full, sizeof(full), 0, g_cortex_root, g_cortex_root_len);
-            n = cortex_append(full, sizeof(full), n, k_rootfs_lib_dirs[i], dir_len);
-            if (lib_dir_list_has(have, full, n)) continue;
+#define CORTEX_N_ROOTFS_LIB_DIRS (sizeof(k_rootfs_lib_dirs) / sizeof(k_rootfs_lib_dirs[0]))
+_Static_assert(CORTEX_N_ROOTFS_LIB_DIRS <= 32, "rootfs_lib_dirs_in_list() keeps one bit per directory");
+
+// Which rootfs library directories the ':'-separated list names (bit i for k_rootfs_lib_dirs[i]),
+// read in one pass. It runs before every exec of a rootfs program, where the caller's
+// LD_LIBRARY_PATH is usually all of them: looking each one up in the whole list was 13 passes over
+// it, a directory string built for each, about a quarter of what the hook did for a posix_spawn().
+static unsigned rootfs_lib_dirs_in_list(const char *list) {
+    unsigned mask = 0;
+    if (!list) return 0;
+    const size_t rl = g_cortex_root_len;
+    for (const char *p = list; *p;) {
+        const char *end = strchr(p, ':');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len > rl && memcmp(p, g_cortex_root, rl) == 0 && p[rl] == '/') {
+            const char *rel = p + rl;
+            size_t rel_len = len - rl;
+            for (size_t i = 0; i < CORTEX_N_ROOTFS_LIB_DIRS; i++) {
+                const char *d = k_rootfs_lib_dirs[i];
+                // strncmp() stops at the end of d, so a shorter d is never read past
+                if (!(mask & (1u << i)) && strncmp(d, rel, rel_len) == 0 && d[rel_len] == '\0') {
+                    mask |= 1u << i;
+                    break;
+                }
+            }
         }
+        if (!end) break;
+        p = end + 1;
+    }
+    return mask;
+}
+
+static size_t append_rootfs_lib_dirs_missing_from(char *out, size_t outsz, size_t used, int separate, const char *have) {
+    // Read before anything is appended: `have` may be `out` itself, and the directories appended
+    // here are all different, so none of them could make a later one count as present.
+    const unsigned present = (have && have[0] != '\0') ? rootfs_lib_dirs_in_list(have) : 0;
+    for (size_t i = 0; i < CORTEX_N_ROOTFS_LIB_DIRS; i++) {
+        if (present & (1u << i)) continue;
+        size_t dir_len = strlen(k_rootfs_lib_dirs[i]);
         if (separate) used = cortex_append(out, outsz, used, ":", 1);
         separate = 1;
         used = cortex_append(out, outsz, used, g_cortex_root, g_cortex_root_len);

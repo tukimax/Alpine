@@ -246,39 +246,63 @@ static int is_chosen_port_fd(int fd) {
     return (__atomic_load_n(&g_chosen_port_fds[fd >> 3], __ATOMIC_RELAXED) >> (fd & 7)) & 1;
 }
 
-// DNS resolution hooking and localhost DNS redirect
+// DNS resolution hooking and localhost DNS redirect. A socket's entry is found by probing from
+// fd % DNS_REDIRECT_MAX on, so two resolver sockets whose numbers differ by 64 keep their own
+// entries (the second overwrote the first, and the first one's replies lost their loopback source).
 #define DNS_REDIRECT_MAX 64
 static struct {
     int fd;
-    struct sockaddr_storage orig;
+    struct sockaddr_storage orig;   // the loopback address the program asked for
     socklen_t orig_len;
+    struct sockaddr_storage target; // the server it went to instead: only its replies are restored
+    socklen_t target_len;
     uint32_t active;
 } g_dns_redirects[DNS_REDIRECT_MAX];
 static pthread_mutex_t g_dns_redirect_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static void record_dns_redirect(int fd, const struct sockaddr *orig, socklen_t orig_len) {
+// The slot of fd, or -1; with want_free, the first free slot when fd has none. Under the mutex.
+static int dns_redirect_slot(int fd, int want_free) {
+    int start = fd % DNS_REDIRECT_MAX, free_slot = -1;
+    for (int i = 0; i < DNS_REDIRECT_MAX; i++) {
+        int idx = (start + i) % DNS_REDIRECT_MAX;
+        if (g_dns_redirects[idx].active) {
+            if (g_dns_redirects[idx].fd == fd) return idx;
+        } else if (free_slot < 0) {
+            free_slot = idx;
+        }
+    }
+    if (!want_free) return -1;
+    return free_slot >= 0 ? free_slot : start; // all in use: the home slot is reused, as before
+}
+
+static void record_dns_redirect(int fd, const struct sockaddr *orig, socklen_t orig_len,
+                                const struct sockaddr *target, socklen_t target_len) {
     if (fd < 0 || !orig) return;
     if (orig_len > sizeof(struct sockaddr_storage)) orig_len = sizeof(struct sockaddr_storage);
+    if (!target) target_len = 0;
+    if (target_len > sizeof(struct sockaddr_storage)) target_len = sizeof(struct sockaddr_storage);
     pthread_mutex_lock(&g_dns_redirect_mutex);
-    int target_idx = (fd >= 0 ? fd : -fd) % DNS_REDIRECT_MAX;
-    g_dns_redirects[target_idx].fd = fd;
-    memcpy(&g_dns_redirects[target_idx].orig, orig, orig_len);
-    g_dns_redirects[target_idx].orig_len = orig_len;
-    g_dns_redirects[target_idx].active = 1;
+    int idx = dns_redirect_slot(fd, 1);
+    g_dns_redirects[idx].fd = fd;
+    memset(&g_dns_redirects[idx].orig, 0, sizeof(g_dns_redirects[idx].orig));
+    memcpy(&g_dns_redirects[idx].orig, orig, orig_len);
+    g_dns_redirects[idx].orig_len = orig_len;
+    memset(&g_dns_redirects[idx].target, 0, sizeof(g_dns_redirects[idx].target));
+    if (target_len) memcpy(&g_dns_redirects[idx].target, target, target_len);
+    g_dns_redirects[idx].target_len = target_len;
+    g_dns_redirects[idx].active = 1;
     pthread_mutex_unlock(&g_dns_redirect_mutex);
 }
 
 static void clear_dns_redirect(int fd) {
     if (fd < 0) return;
-    int target_idx = (fd >= 0 ? fd : -fd) % DNS_REDIRECT_MAX;
-    if (!g_dns_redirects[target_idx].active || g_dns_redirects[target_idx].fd != fd) {
-        return;
-    }
     pthread_mutex_lock(&g_dns_redirect_mutex);
-    if (g_dns_redirects[target_idx].active && g_dns_redirects[target_idx].fd == fd) {
-        g_dns_redirects[target_idx].active = 0;
-        g_dns_redirects[target_idx].fd = -1;
-        g_dns_redirects[target_idx].orig_len = 0;
+    int idx = dns_redirect_slot(fd, 0);
+    if (idx >= 0) {
+        g_dns_redirects[idx].active = 0;
+        g_dns_redirects[idx].fd = -1;
+        g_dns_redirects[idx].orig_len = 0;
+        g_dns_redirects[idx].target_len = 0;
     }
     pthread_mutex_unlock(&g_dns_redirect_mutex);
 }
@@ -300,53 +324,68 @@ int close(int fd) {
     return orig_close ? orig_close(fd) : -1;
 }
 
+// What the hook keeps of a descriptor goes with it to its copy: the port it chose, whether it is in
+// the home, its synthetic contents.
 int dup(int oldfd) {
     static int (*orig_dup)(int) = NULL;
     if (!orig_dup) orig_dup = (int (*)(int))dlsym(RTLD_NEXT, "dup");
     int ret = orig_dup ? orig_dup(oldfd) : -1;
-    if (ret >= 0) synth_fd_copy(oldfd, ret);
-    if (ret >= 0) home_fd_set(ret, home_fd_is(oldfd));
+    if (ret >= 0) {
+        synth_fd_copy(oldfd, ret);
+        home_fd_set(ret, home_fd_is(oldfd));
+        set_chosen_port_fd(ret, is_chosen_port_fd(oldfd));
+    }
     return ret;
+}
+
+// dup2() and dup3() close newfd first when they succeed: what was kept of it goes, and only then
+// (a failure, EBADF for oldfd, leaves newfd as it was). A memfd closed that way gives up its locks.
+static void dup_closing(int oldfd, int newfd) {
+    if (oldfd == newfd || newfd < 0) return;
+    if (fcntl(oldfd, F_GETFD) < 0) return; // it will fail: newfd stays open
+    if (__atomic_load_n(&g_memfd_locks_used, __ATOMIC_RELAXED)) memfd_lock_closing(newfd);
+}
+
+static void dup_copied(int oldfd, int newfd, int chosen, int home) {
+    clear_dns_redirect(newfd);
+    set_chosen_port_fd(newfd, chosen);
+    synth_fd_copy(oldfd, newfd);
+    home_fd_set(newfd, home);
 }
 
 int dup2(int oldfd, int newfd) {
     static int (*orig_dup2)(int, int) = NULL;
     if (!orig_dup2) orig_dup2 = (int (*)(int, int))dlsym(RTLD_NEXT, "dup2");
+    int chosen = is_chosen_port_fd(oldfd);
+    int home = home_fd_is(oldfd);
+    dup_closing(oldfd, newfd);
     int ret = orig_dup2 ? orig_dup2(oldfd, newfd) : -1;
-    if (ret >= 0 && oldfd != newfd) {
-        // dup2() closes newfd first: its redirect, chosen-port mark and memfd lock go with it
-        clear_dns_redirect(newfd);
-        if (__atomic_load_n(&g_memfd_locks_used, __ATOMIC_RELAXED)) memfd_lock_closing(newfd);
-        set_chosen_port_fd(newfd, is_chosen_port_fd(oldfd));
-        synth_fd_copy(oldfd, newfd); // only once newfd is that file
-        home_fd_set(newfd, home_fd_is(oldfd));
-    }
+    if (ret >= 0 && oldfd != newfd) dup_copied(oldfd, newfd, chosen, home);
     return ret;
 }
 
 int dup3(int oldfd, int newfd, int flags) {
     static int (*orig_dup3)(int, int, int) = NULL;
     if (!orig_dup3) orig_dup3 = (int (*)(int, int, int))dlsym(RTLD_NEXT, "dup3");
+    int chosen = is_chosen_port_fd(oldfd);
+    int home = home_fd_is(oldfd);
+    if (oldfd != newfd) dup_closing(oldfd, newfd);
     int ret = orig_dup3 ? orig_dup3(oldfd, newfd, flags) : -1;
-    if (ret >= 0 && oldfd != newfd) {
-        // dup3() closes newfd first: its redirect, chosen-port mark and memfd lock go with it
-        clear_dns_redirect(newfd);
-        if (__atomic_load_n(&g_memfd_locks_used, __ATOMIC_RELAXED)) memfd_lock_closing(newfd);
-        set_chosen_port_fd(newfd, is_chosen_port_fd(oldfd));
-        synth_fd_copy(oldfd, newfd); // only once newfd is that file
-        home_fd_set(newfd, home_fd_is(oldfd));
-    }
+    if (ret >= 0) dup_copied(oldfd, newfd, chosen, home);
     return ret;
 }
 
-static int get_dns_redirect(int fd, struct sockaddr_storage *orig, socklen_t *orig_len) {
+static int get_dns_redirect(int fd, struct sockaddr_storage *orig, socklen_t *orig_len,
+                            struct sockaddr_storage *target, socklen_t *target_len) {
     if (fd < 0) return 0;
     int found = 0;
     pthread_mutex_lock(&g_dns_redirect_mutex);
-    int target_idx = (fd >= 0 ? fd : -fd) % DNS_REDIRECT_MAX;
-    if (g_dns_redirects[target_idx].active && g_dns_redirects[target_idx].fd == fd) {
-        if (orig) *orig = g_dns_redirects[target_idx].orig;
-        if (orig_len) *orig_len = g_dns_redirects[target_idx].orig_len;
+    int idx = dns_redirect_slot(fd, 0);
+    if (idx >= 0) {
+        if (orig) *orig = g_dns_redirects[idx].orig;
+        if (orig_len) *orig_len = g_dns_redirects[idx].orig_len;
+        if (target) *target = g_dns_redirects[idx].target;
+        if (target_len) *target_len = g_dns_redirects[idx].target_len;
         found = 1;
     }
     pthread_mutex_unlock(&g_dns_redirect_mutex);
@@ -592,6 +631,18 @@ static socklen_t dns_redirect_target(const struct sockaddr *orig, struct sockadd
     return sizeof(*dst);
 }
 
+// Whether a reply's source is the server a redirected query went to (address and port; an IPv4
+// server answering an IPv6 socket shows up as ::ffff:a.b.c.d, as the target was written)
+static int dns_reply_is_from(const struct sockaddr *addr, const struct sockaddr_storage *target, socklen_t target_len) {
+    if (!target_len || target->ss_family != addr->sa_family) return 0;
+    if (addr->sa_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)addr, *t = (const struct sockaddr_in *)target;
+        return a->sin_port == t->sin_port && a->sin_addr.s_addr == t->sin_addr.s_addr;
+    }
+    const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)addr, *t = (const struct sockaddr_in6 *)target;
+    return a->sin6_port == t->sin6_port && memcmp(&a->sin6_addr, &t->sin6_addr, sizeof(a->sin6_addr)) == 0;
+}
+
 // Puts the loopback address that a DNS socket was redirected from back into the source address of a
 // reply (`cap` is the size of the caller's buffer), so resolvers that check the sender accept it.
 static void restore_dns_source(int fd, struct sockaddr *addr, socklen_t cap, socklen_t *len) {
@@ -605,14 +656,26 @@ static void restore_dns_source(int fd, struct sockaddr *addr, socklen_t cap, soc
         return;
     }
     if (port != htons(53)) return;
-    struct sockaddr_storage orig;
-    socklen_t orig_len = 0;
-    if (!get_dns_redirect(fd, &orig, &orig_len) || orig.ss_family != addr->sa_family) return;
+    struct sockaddr_storage orig, target;
+    socklen_t orig_len = 0, target_len = 0;
+    if (!get_dns_redirect(fd, &orig, &orig_len, &target, &target_len) || orig.ss_family != addr->sa_family) return;
+    // Only a reply from the server the query went to stands in for the loopback one: a packet from
+    // anywhere else keeps its own source, so the resolver can still refuse it (it took any port 53)
+    if (!dns_reply_is_from(addr, &target, target_len)) return;
     memcpy(addr, &orig, orig_len < cap ? orig_len : cap);
     if (len) *len = orig_len;
 }
 
 #define CORTEX_ADDRINFO_MAGIC 0x434f5254
+
+// The protocol of a socket type, as glibc fills it in: UDP for datagrams (socat UDP, HTTP/3 got TCP)
+static int default_protocol(int socktype) {
+    switch (socktype) {
+    case SOCK_DGRAM: return IPPROTO_UDP;
+    case SOCK_STREAM: return IPPROTO_TCP;
+    default: return 0;
+    }
+}
 
 // One addrinfo for an IPv4 (4 bytes) or IPv6 (16 bytes) address; freed by the freeaddrinfo hook.
 static struct addrinfo *alloc_addrinfo(const char *node, int family, const void *addr, int port, int socktype, int protocol) {
@@ -639,7 +702,7 @@ static struct addrinfo *alloc_addrinfo(const char *node, int family, const void 
     ai->ai_flags = CORTEX_ADDRINFO_MAGIC;
     ai->ai_family = family;
     ai->ai_socktype = socktype ? socktype : SOCK_STREAM;
-    ai->ai_protocol = protocol ? protocol : IPPROTO_TCP;
+    ai->ai_protocol = protocol ? protocol : default_protocol(ai->ai_socktype);
     ai->ai_addrlen = len;
     ai->ai_addr = (struct sockaddr *)sa;
     ai->ai_canonname = node ? strdup(node) : NULL;
@@ -886,6 +949,8 @@ static int synthesize_fallback_addrinfo(const char *node, const char *service,
     int protocol = hints ? hints->ai_protocol : 0;
     int family = hints ? hints->ai_family : AF_UNSPEC;
     int hflags = hints ? hints->ai_flags : 0;
+    // Only the internet families have addresses here (EAI_FAMILY for any other, as musl answers)
+    if (family != AF_UNSPEC && family != AF_INET && family != AF_INET6) return EAI_FAMILY;
 
     int port = 0;
     if (service) {
@@ -904,6 +969,8 @@ static int synthesize_fallback_addrinfo(const char *node, const char *service,
             }
             if (numeric && p <= 65535) {
                 port = (int)p;
+            } else if (hflags & AI_NUMERICSERV) {
+                return EAI_SERVICE; // a name is not wanted
             } else {
                 struct servent se, *found = NULL;
                 char se_buf[1024];
@@ -954,7 +1021,8 @@ static int synthesize_fallback_addrinfo(const char *node, const char *service,
         return 0;
     }
 
-    // The built-in addresses below are IPv4 ones.
+    // The built-in addresses below are IPv4 ones, for when no DNS server could be asked at all: a
+    // server that said the name does not exist is believed (typo.github.com is not GitHub's address)
     if (family == AF_INET6) return EAI_NONAME;
 
     // A server answered that there is no such name (or no record of the address families asked for):
@@ -1296,7 +1364,11 @@ static int rootfs_hosts_lookup(const char *name, char out[][INET6_ADDRSTRLEN], i
     if (snprintf(path, sizeof(path), "%s/etc/hosts", g_cortex_root) >= (int)sizeof(path)) return 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
-    size_t cap = 1 << 20, len = 0; // a hosts file larger than 1 MiB is read up to there
+    // As much memory as the file needs (it was 1 MiB for every lookup of every name); a hosts file
+    // larger than 1 MiB is read up to there
+    struct stat st;
+    size_t cap = (fstat(fd, &st) == 0 && st.st_size > 0) ? (size_t)st.st_size : 4096, len = 0;
+    if (cap > (1 << 20)) cap = 1 << 20;
     char *text = malloc(cap + 1);
     if (!text) {
         close(fd);
@@ -1601,6 +1673,10 @@ int res_ninit(res_state statp) {
     static int (*orig_res_ninit)(res_state) = NULL;
     if (!orig_res_ninit) orig_res_ninit = (int (*)(res_state))dlsym(RTLD_NEXT, "res_ninit");
     if (statp) {
+        // Never closed first, whatever its options say: res_ninit is given uninitialized memory
+        // (apt's SRV lookup passes a fresh stack struct), and glibc's own res_ninit does not look
+        // at it either. Taking leftover bytes for RES_INIT and calling res_nclose freed garbage
+        // pointers: "free(): invalid pointer" in apt's http method, every other run (#95).
         memset(statp, 0, sizeof(*statp));
         statp->_vcsock = -1;
         for (int i = 0; i < MAXNS; i++) {

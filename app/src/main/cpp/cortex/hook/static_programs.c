@@ -1,7 +1,10 @@
 // Part of libcortex-hook.so, included by cortex-hook.c (one translation unit, so the
 // parts share their static functions and are built with the same command as before).
 //
-// Statically linked programs: their seccomp-blocked system calls are patched before they run.
+// Statically linked programs: their seccomp-blocked system calls are patched before they run, and
+// where they start other programs is kept for libcortex-exec.so (exec_sites.h).
+
+#include "../exec_sites.h"
 
 // ---- Static programs ----------------------------------------------------------------------
 // A statically linked program (gcc -static) carries its own copy of the C library, whose system
@@ -51,16 +54,19 @@ static int a64_ends_syscall_window(uint32_t insn) {
     return 0;
 }
 
-static size_t a64_patch_seccomp_syscalls(unsigned char *data, size_t start, size_t end) {
+// The calls whose "mov" is in data[start, end), their "svc" looked for up to `limit` (the end of
+// what was read: the file is read a piece at a time)
+static size_t a64_patch_seccomp_syscalls_lim(unsigned char *data, size_t start, size_t end, size_t limit) {
     size_t patched = 0;
     start = (start + 3) & ~(size_t)3;
+    if (end > limit) end = limit;
     for (size_t pos = start; pos + 4 <= end; pos += 4) {
         uint32_t insn = rd32(data + pos);
         int result = 0;
         // movz x8, #nr / movz w8, #nr
         if ((insn & 0x7fe0001fu) == 0x52800008u) {
             result = a64_blocked_syscall((insn >> 5) & 0xffff);
-        } else if (insn == 0x69412062u && pos + 8 <= end && rd32(data + pos + 4) == 0xd4000001u) {
+        } else if (insn == 0x69412062u && pos + 8 <= limit && rd32(data + pos + 4) == 0xd4000001u) {
             // musl's static set*id wrappers funnel through __setxid(), whose one svc follows
             // "ldpsw x2, x8, [x3, #8]": the number travels in w0 and x8 is loaded from a table,
             // so the movz-x8 pattern above cannot see these calls. __setxid() serves only the
@@ -71,7 +77,7 @@ static size_t a64_patch_seccomp_syscalls(unsigned char *data, size_t start, size
             continue;
         }
         if (!result) continue;
-        for (size_t s = pos + 4, i = 0; s + 4 <= end && i < CORTEX_STATIC_WINDOW; s += 4, i++) {
+        for (size_t s = pos + 4, i = 0; s + 4 <= limit && i < CORTEX_STATIC_WINDOW; s += 4, i++) {
             uint32_t next = rd32(data + s);
             if (next == 0xd4000001u) { // svc #0
                 wr32(data + s, result == 3 ? 0xd503201fu  /* nop */
@@ -84,6 +90,10 @@ static size_t a64_patch_seccomp_syscalls(unsigned char *data, size_t start, size
         }
     }
     return patched;
+}
+
+static size_t a64_patch_seccomp_syscalls(unsigned char *data, size_t start, size_t end) {
+    return a64_patch_seccomp_syscalls_lim(data, start, end, end);
 }
 
 // 32-bit ARM: the three calls glibc makes on its own, with the exact patterns of the script
@@ -192,7 +202,7 @@ static size_t patch_seccomp_syscalls(unsigned char *data, size_t start, size_t e
 }
 
 // Reads the program headers of an ELF file into `ph` (as 64-bit fields); returns their number, or -1.
-struct cortex_phdr { uint32_t type, flags; uint64_t offset, vaddr, filesz; };
+struct cortex_phdr { uint32_t type, flags; uint64_t offset, filesz, vaddr; };
 static int read_elf_phdrs(int fd, uint16_t *machine, struct cortex_phdr *ph, int max) {
     unsigned char eh[64];
     if (pread(fd, eh, sizeof(eh), 0) < 52 || memcmp(eh, "\x7f" "ELF", 4) != 0 || eh[5] != 1) return -1;
@@ -249,6 +259,10 @@ static int elf_is_go(int fd, const struct cortex_phdr *ph, int n) {
 
 #define CORTEX_STATIC_XATTR "user.cortex.seccomp"
 #define CORTEX_STATIC_MAX_CODE (256u * 1024 * 1024)
+// An AArch64 program is read this much at a time (Codex's code alone is 290 MB), and a little more,
+// for a call whose "svc" is in the next piece
+#define CORTEX_STATIC_CHUNK (8u * 1024 * 1024)
+#define CORTEX_STATIC_OVERLAP (4u * (CORTEX_STATIC_WINDOW + 1))
 
 #ifdef CORTEX_HAVE_GOSYS
 static int prepare_go_program(int fd, const char *path, const struct stat *st);
@@ -257,9 +271,10 @@ static uint32_t go_blob_fingerprint(void);
 static int go_disabled(void);
 #endif
 
-// What was done to a file is recorded with its size and time, with the rootfs (a Go program carries
-// the paths of it) and with the code Go programs are given (go_programs.c): a newer Cortex looks at
-// the programs again.
+// What was done to a file is recorded with its size and time, with the rootfs and the runner (a Go
+// program carries the paths of both: the runner's directory is another one after every update of the
+// app, #102) and with the code Go programs are given (go_programs.c): a newer Cortex looks at the
+// programs again.
 static void static_marker(const struct stat *st, char *buf, size_t size) {
     unsigned fingerprint = 0;
     const char *off = "";
@@ -285,7 +300,7 @@ static int prepare_static_program_ex(const char *path, int go_only) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     struct stat st;
-    char marker[PATH_MAX + 96], seen[PATH_MAX + 96];
+    char marker[2 * PATH_MAX + 96], seen[2 * PATH_MAX + 96];
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
         return -1;
@@ -312,6 +327,9 @@ static int prepare_static_program_ex(const char *path, int go_only) {
     uint16_t machine = 0;
     int n = read_elf_phdrs(fd, &machine, ph, 64);
     if (go_only && !(n >= 0 && machine == EM_AARCH64 && elf_is_go(fd, ph, n))) {
+        // Not a Go program: nothing to do, and next time one getxattr says so (every dynamic program
+        // started comes here)
+        if (n >= 0) fsetxattr(fd, CORTEX_STATIC_XATTR, marker, strlen(marker), 0);
         close(fd);
         return 0;
     }
@@ -354,10 +372,49 @@ static int prepare_static_program_ex(const char *path, int go_only) {
     int total = 0;
     int wfd = -1;
     int made_writable = 0;
-    for (int i = 0; i < n; i++) {
+    // Writes code[0, len) back at off: the file is opened for writing the first time (made writable
+    // for that moment when it is read-only). ETXTBSY: the program is running right now, so it was
+    // handled when it started.
+#define STATIC_WRITE_BACK(code, len, off) do { \
+        if (wfd < 0) { \
+            wfd = open(path, O_WRONLY | O_CLOEXEC); \
+            if (wfd < 0 && errno == EACCES && fchmod(fd, (st.st_mode | S_IWUSR) & 07777) == 0) { \
+                made_writable = 1; \
+                wfd = open(path, O_WRONLY | O_CLOEXEC); \
+            } \
+        } \
+        if (wfd < 0 || pwrite(wfd, (code), (len), (off_t)(off)) != (ssize_t)(len)) total = -1; \
+    } while (0)
+
+    struct cortex_exec_sites sites;
+    memset(&sites, 0, sizeof(sites));
+    uint32_t nsites = 0, sites_found = 0;
+    for (int i = 0; i < n && total >= 0; i++) {
         if (ph[i].type != 1 /* PT_LOAD */ || !(ph[i].flags & 1 /* PF_X */) || ph[i].filesz == 0) continue;
-        if (ph[i].filesz > CORTEX_STATIC_MAX_CODE || ph[i].offset > (uint64_t)st.st_size ||
-            ph[i].filesz > (uint64_t)st.st_size - ph[i].offset) continue;
+        if (ph[i].offset > (uint64_t)st.st_size || ph[i].filesz > (uint64_t)st.st_size - ph[i].offset) continue;
+        if (machine == EM_AARCH64) {
+            // A piece at a time, each read with the start of the next (a call across the two), and
+            // written back whole when something in it was patched: the next piece is read after that
+            unsigned char *code = (unsigned char *)malloc(CORTEX_STATIC_CHUNK + CORTEX_STATIC_OVERLAP);
+            if (!code) continue;
+            for (uint64_t at = 0; at < ph[i].filesz && total >= 0; at += CORTEX_STATIC_CHUNK) {
+                uint64_t left = ph[i].filesz - at;
+                size_t main_len = left < CORTEX_STATIC_CHUNK ? (size_t)left : CORTEX_STATIC_CHUNK;
+                size_t len = left < CORTEX_STATIC_CHUNK + CORTEX_STATIC_OVERLAP ? (size_t)left
+                                                                                  : CORTEX_STATIC_CHUNK + CORTEX_STATIC_OVERLAP;
+                if (pread(fd, code, len, (off_t)(ph[i].offset + at)) != (ssize_t)len) break;
+                size_t patched = a64_patch_seccomp_syscalls_lim(code, 0, main_len, len);
+                sites_found += cxs_find_exec_sites(code, 0, main_len, len, ph[i].offset + at, ph[i].offset,
+                                                   ph[i].vaddr, sites.site, &nsites, CORTEX_EXEC_SITES_MAX);
+                if (patched > 0) {
+                    STATIC_WRITE_BACK(code, len, ph[i].offset + at);
+                    if (total >= 0) total += (int)patched;
+                }
+            }
+            free(code);
+            continue;
+        }
+        if (ph[i].filesz > CORTEX_STATIC_MAX_CODE) continue;
         size_t len = (size_t)ph[i].filesz;
         unsigned char *code = (unsigned char *)malloc(len);
         if (!code) continue;
@@ -367,23 +424,12 @@ static int prepare_static_program_ex(const char *path, int go_only) {
         }
         size_t patched = patch_seccomp_syscalls(code, 0, len, machine);
         if (patched > 0) {
-            if (wfd < 0) {
-                wfd = open(path, O_WRONLY | O_CLOEXEC);
-                if (wfd < 0 && errno == EACCES && fchmod(fd, (st.st_mode | S_IWUSR) & 07777) == 0) {
-                    made_writable = 1;
-                    wfd = open(path, O_WRONLY | O_CLOEXEC);
-                }
-            }
-            // ETXTBSY: the program is running right now, so it was handled when it started.
-            if (wfd < 0 || pwrite(wfd, code, len, (off_t)ph[i].offset) != (ssize_t)len) {
-                free(code);
-                total = -1;
-                break;
-            }
-            total += (int)patched;
+            STATIC_WRITE_BACK(code, len, ph[i].offset);
+            if (total >= 0) total += (int)patched;
         }
         free(code);
     }
+#undef STATIC_WRITE_BACK
     if (wfd >= 0) {
         // Keep the times: make and friends must not see a rebuilt program.
         const struct timespec times[2] = { st.st_atim, st.st_mtim };
@@ -394,6 +440,19 @@ static int prepare_static_program_ex(const char *path, int go_only) {
     if (total >= 0) {
         struct stat after;
         if (fstat(fd, &after) == 0) {
+            // Where it starts programs, for libcortex-exec.so: all of them or none (a call left out
+            // would start programs the old way, which is worse than knowing it is not handled)
+            if (machine == EM_AARCH64 && nsites > 0 && sites_found == nsites) {
+                sites.magic = CORTEX_EXEC_SITES_MAGIC;
+                sites.count = nsites;
+                sites.size = (int64_t)after.st_size;
+                sites.mtime_sec = (int64_t)after.st_mtim.tv_sec;
+                sites.mtime_nsec = (int64_t)after.st_mtim.tv_nsec;
+                fsetxattr(fd, CORTEX_EXEC_SITES_XATTR, &sites,
+                          CORTEX_EXEC_SITES_HEAD + (size_t)nsites * sizeof(struct cortex_exec_site), 0);
+            } else {
+                fremovexattr(fd, CORTEX_EXEC_SITES_XATTR);
+            }
             static_marker(&after, marker, sizeof(marker));
             fsetxattr(fd, CORTEX_STATIC_XATTR, marker, strlen(marker), 0);
         }

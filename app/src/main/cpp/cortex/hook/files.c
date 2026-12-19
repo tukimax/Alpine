@@ -410,7 +410,7 @@ off64_t lseek64(int fd, off64_t offset, int whence) {
 // The process a /proc path is of ("/proc/123", "/proc/self/status", "/proc/thread-self/..."), with
 // the rest of the path after it in *rest; 0 for another path
 static pid_t proc_path_pid(const char *path, const char **rest) {
-    if (!path || strncmp(path, "/proc/", 6) != 0) return 0;
+    if (!path || !cortex_has_prefix(path, "/proc/", 6)) return 0;
     const char *p = path + 6;
     pid_t pid = 0;
     if (strncmp(p, "self", 4) == 0 && (p[4] == '/' || p[4] == '\0')) {
@@ -891,8 +891,13 @@ int open(const char *pathname, int flags, ...) {
     if (is_proc_self_exe(pathname)) {
         if (g_real_exe[0] != '\0') {
             pathname = g_real_exe;
-        } else if (handle_proc_self_exe(exe_buf, sizeof(exe_buf)) > 0) {
-            pathname = exe_buf;
+        } else {
+            // the path as readlink() gives it, without a NUL at its end
+            ssize_t exe_len = handle_proc_self_exe(exe_buf, sizeof(exe_buf) - 1);
+            if (exe_len > 0) {
+                exe_buf[exe_len] = '\0';
+                pathname = exe_buf;
+            }
         }
     }
     char buf[PATH_MAX];
@@ -935,12 +940,17 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     if (is_proc_self_exe(pathname)) {
         if (g_real_exe[0] != '\0') {
             pathname = g_real_exe;
-        } else if (handle_proc_self_exe(exe_buf, sizeof(exe_buf)) > 0) {
-            pathname = exe_buf;
+        } else {
+            // the path as readlink() gives it, without a NUL at its end
+            ssize_t exe_len = handle_proc_self_exe(exe_buf, sizeof(exe_buf) - 1);
+            if (exe_len > 0) {
+                exe_buf[exe_len] = '\0';
+                pathname = exe_buf;
+            }
         }
     }
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     if (open_needs_mode(flags)) {
         va_list args;
         va_start(args, flags);
@@ -1035,16 +1045,24 @@ int openat2(int dirfd, const char *pathname, cortex_open_how_arg_t how, size_t u
     if (is_proc_self_exe(pathname)) {
         if (g_real_exe[0] != '\0') {
             pathname = g_real_exe;
-        } else if (handle_proc_self_exe(exe_buf, sizeof(exe_buf)) > 0) {
-            pathname = exe_buf;
+        } else {
+            // the path as readlink() gives it, without a NUL at its end
+            ssize_t exe_len = handle_proc_self_exe(exe_buf, sizeof(exe_buf) - 1);
+            if (exe_len > 0) {
+                exe_buf[exe_len] = '\0';
+                pathname = exe_buf;
+            }
         }
     }
     char buf[PATH_MAX];
-    const char *target = (pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    // With RESOLVE_IN_ROOT an absolute path is resolved beneath dirfd, not from "/": it is not the
+    // rootfs's path and is left as it is.
+    const int in_root = how && usize >= 24 && (how->resolve & 0x10 /* RESOLVE_IN_ROOT */);
+    const char *target = (pathname[0] == '/' && !in_root) ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
     if (orig_openat2) {
         int ret = orig_openat2(dirfd, target, how, usize);
         if (ret < 0 && how && (how->flags & O_ACCMODE) == O_RDONLY &&
-            is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+            !in_root && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
             return open_synthetic_proc_version(pathname, (int)(how->flags & 0xffffffffu));
         }
         if (ret >= 0 || errno != ENOSYS) return ret;
@@ -1052,14 +1070,16 @@ int openat2(int dirfd, const char *pathname, cortex_open_how_arg_t how, size_t u
 #ifdef __NR_openat2
     long sret = call_orig_syscall(__NR_openat2, (unsigned long)dirfd, (unsigned long)target, (unsigned long)how, (unsigned long)usize, 0, 0);
     if (sret < 0 && how && (how->flags & O_ACCMODE) == O_RDONLY &&
-        is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+        !in_root && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
         return open_synthetic_proc_version(pathname, (int)(how->flags & 0xffffffffu));
     }
     if (sret >= 0 || errno != ENOSYS) {
         return (int)sret;
     }
 #endif
-    if (!how || usize < 16) {
+    // The checks of the kernel's openat2 (struct open_how is 24 bytes since its first version)
+    if (!how || usize < 24 || (how->flags >> 32) != 0 || (how->mode & ~(uint64_t)07777u) != 0 ||
+        (how->mode != 0 && !open_needs_mode((int)how->flags))) {
         errno = EINVAL;
         return -1;
     }
@@ -1068,10 +1088,10 @@ int openat2(int dirfd, const char *pathname, cortex_open_how_arg_t how, size_t u
 
     // RESOLVE_BENEATH, RESOLVE_NO_SYMLINKS and the other resolve flags restrict every component of
     // the path, which a plain openat() cannot do (a symlink in the middle would still be followed).
-    // Say so: callers such as gnulib's openat2 (GNU tar) then walk the path safely themselves.
+    // GNU tar 1.35 has no fallback of its own ("Cannot open: Function not implemented" for every
+    // file it extracted on kernels before 5.6, #84): the path is walked one component at a time.
     if (how->resolve != 0) {
-        errno = ENOSYS;
-        return -1;
+        return cortex_openat2_walk(dirfd, target, flags, mode, how->resolve);
     }
 
     if (open_needs_mode(flags)) {
@@ -1092,7 +1112,7 @@ int fchmodat2(int dirfd, const char *pathname, mode_t mode, int flags) {
         return -1;
     }
     char buf[PATH_MAX];
-    const char *target = (pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     if (orig_fchmodat2) {
         int ret = orig_fchmodat2(dirfd, target, mode, flags);
         if (ret == 0 || errno != ENOSYS) return ret;
@@ -1351,6 +1371,37 @@ DIR *opendir(const char *name) {
     return orig_opendir(target);
 }
 
+// Hook glob: musl's glob() calls opendir()/lstat() internally without going through PLT,
+// so LD_PRELOAD's opendir() is bypassed. Rewrite the pattern into the rootfs and strip
+// g_cortex_root from the returned matches in-place.
+int glob(const char *pattern, int flags, int (*errfunc)(const char *, int), glob_t *pglob) {
+    static int (*orig_glob)(const char *, int, int (*)(const char *, int), glob_t *) = NULL;
+    if (!orig_glob) orig_glob = (int (*)(const char *, int, int (*)(const char *, int), glob_t *))dlsym(RTLD_NEXT, "glob");
+    if (!orig_glob) return GLOB_ABORTED;
+    char buf[PATH_MAX];
+    const char *target = rewrite_path(pattern, buf, sizeof(buf));
+    int ret = orig_glob(target, flags, errfunc, pglob);
+    if (target != pattern && pglob && pglob->gl_pathv && g_cortex_root_len > 0) {
+        size_t start = (flags & GLOB_DOOFFS) ? pglob->gl_offs : 0;
+        size_t end = start + pglob->gl_pathc;
+        for (size_t i = start; i < end; i++) {
+            char *p = pglob->gl_pathv[i];
+            if (!p) continue;
+            if (strncmp(p, g_cortex_root, g_cortex_root_len) == 0 &&
+                (p[g_cortex_root_len] == '/' || p[g_cortex_root_len] == '\0')) {
+                if (p[g_cortex_root_len] == '\0') {
+                    p[0] = '/';
+                    p[1] = '\0';
+                } else {
+                    size_t rest_len = strlen(p + g_cortex_root_len);
+                    memmove(p, p + g_cortex_root_len, rest_len + 1);
+                }
+            }
+        }
+    }
+    return ret;
+}
+
 // Hook stat
 int stat(const char *pathname, struct stat *statbuf) {
     static int (*orig_stat)(const char *, struct stat *) = NULL;
@@ -1496,7 +1547,7 @@ int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
     static int (*orig_fstatat)(int, const char *, struct stat *, int) = NULL;
     if (!orig_fstatat) orig_fstatat = (int (*)(int, const char *, struct stat *, int))cortex_next((void *)fstatat, "fstatat");
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     int ret = orig_fstatat ? orig_fstatat(dirfd, target, statbuf, flags) : -1;
     if (ret == 0 && statbuf && (flags & AT_SYMLINK_NOFOLLOW) && S_ISLNK(statbuf->st_mode) && g_cortex_root[0] != '\0' && target &&
         readlink_result_may_change((long long)statbuf->st_size)) {
@@ -1578,7 +1629,7 @@ int __fxstatat(int ver, int dirfd, const char *pathname, struct stat *statbuf, i
     static int (*orig___fxstatat)(int, int, const char *, struct stat *, int) = NULL;
     if (!orig___fxstatat) orig___fxstatat = (int (*)(int, int, const char *, struct stat *, int))dlsym(RTLD_NEXT, "__fxstatat");
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     int ret = orig___fxstatat ? orig___fxstatat(ver, dirfd, target, statbuf, flags) : fstatat(dirfd, target, statbuf, flags);
     return maybe_proc_version_stat(ret, pathname, statbuf);
 }
@@ -1587,7 +1638,7 @@ int __fxstatat64(int ver, int dirfd, const char *pathname, struct stat64 *statbu
     static int (*orig___fxstatat64)(int, int, const char *, struct stat64 *, int) = NULL;
     if (!orig___fxstatat64) orig___fxstatat64 = (int (*)(int, int, const char *, struct stat64 *, int))dlsym(RTLD_NEXT, "__fxstatat64");
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     int ret = orig___fxstatat64 ? orig___fxstatat64(ver, dirfd, target, statbuf, flags) : fstatat(dirfd, target, (struct stat *)statbuf, flags);
     return maybe_proc_version_stat(ret, pathname, statbuf);
 }
@@ -1602,7 +1653,7 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
     static int (*orig_statx)(int, const char *, int, unsigned int, struct statx *) = NULL;
     if (!orig_statx) orig_statx = (int (*)(int, const char *, int, unsigned int, struct statx *))dlsym(RTLD_NEXT, "statx");
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     int ret = orig_statx ? orig_statx(dirfd, target, flags, mask, statxbuf) : -1;
     if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
         fill_synthetic_proc_version_statx(pathname, statxbuf);

@@ -1,217 +1,636 @@
-// Part of libcortex-hook.so, included by cortex-hook.c (one translation unit, so the parts
-// share their static functions and are built with the same command as before).
+// Part of libcortex-hook.so, included by cortex-hook.c (one translation unit, so the
+// parts share their static functions and are built with the same command as before).
 //
-// Bun binaries: the environment the exec code gives them carries the real paths their raw data
-// file calls need (exec.c bun_real_env()), and getcwd() answers the guest path for what their
-// user interface shows. A guest path a bun binary passes back to a raw system call of its own
-// (its realpath() is an open and a readlink of /proc/self/fd/N, so the cwd it shows goes back
-// into an openat) would not exist for Android's kernel. Before such a binary starts, every raw
-// path-carrying system-call site ("mov x8, #nr; svc #0" with the path in x1, the calls bun makes
-// raw: faccessat 48, openat 56, fstatat 79, fchmodat 53, openat2 437) is changed to
-// "brk #CORTEX_BUN_BRK_IMM": the hook's SIGTRAP handler (signals.c) answers the trap with the
-// same call on the path mapped into the rootfs (idempotent for the real paths of the
-// environment). The file's size, times and mode are kept; the marker records what was done, as
-// for the static programs.
+// Programs that make system calls of their own ("svc #0" in their code, not the C library's
+// functions): those made with Bun (bun itself, and the single files "bun build --compile" makes:
+// opencode, Claude Code, oh-my-pi, ...: Zig's calls), and the Rust programs that use rustix (cargo,
+// through the tempfile crate: "cargo add" wrote Cargo.toml with a rename of its own, #105). The hook
+// does not see those calls: "/home/proj/README.md" was a path that did not exist for them. Bun's
+// readFile, readdir, writeFile, Bun.file, import and require failed with ENOENT on any path of the
+// rootfs spelled as Ubuntu spells it, the paths users type, the ones git prints and the ones in their
+// configuration; "bun /home/.bun/bin/omp" did not find the script and ran "omp" as a command instead:
+// the script again, until the arguments were too long for the kernel (E2BIG).
+//
+// When the hook is loaded into a program (AArch64), the "svc #0" of its own code that make a call
+// with a path are changed, in memory, into branches to a few instructions each, which map the path
+// into the rootfs as the hook does for C programs, make the call and go back. Only the pages with such
+// an instruction become memory of the process's own; the rest stays the file's. Where they are is kept
+// in an extended attribute of the program's file, with its size and time, so that a program is looked
+// through once (most have none). Go's programs are left alone: their stacks are too small for this
+// code, and they get code of their own (go_programs.c). CORTEX_RAW_PATHS=0 (or CORTEX_BUN_RAW_PATHS=0)
+// leaves every program as it is.
+//
+// Ported from upstream v1.30.7 (hook/bun_syscalls.c). It runs for every dynamic program this
+// library is loaded into, which here is every program of the rootfs (musl), not only Bun's.
 
-#ifdef CORTEX_HAVE_GOSYS
+#if defined(__aarch64__)
 
-// Whether bun's trap sites are left as they are (CORTEX_NO_BUN=1, any value but empty or 0): the
-// calls are then raw, and a bun binary's own open of a path getcwd() answered fails on Android's
-// kernel as before.
-static int bun_trap_disabled(void) {
-    const char *v = getenv("CORTEX_NO_BUN");
-    return v && v[0] != '\0' && strcmp(v, "0") != 0;
-}
-
-// The system-call numbers whose first argument is a path (a1), which bun's raw sites can carry.
-// A site with another number keeps its plain "svc #0". (aarch64 numbers: 48 faccessat, 56 openat,
-// 79 fstatat, 53 fchmodat, 437 openat2 — 80 is fstat, which carries no path.)
-static int bun_path_syscall(uint32_t nr) {
+// The calls with a path that are mapped: the arguments that hold one (bit 0: x0, bit 1: x1, ...), and
+// BUN_PATH_RESULT for those that answer with a path (getcwd, readlinkat), shown as the hook shows it
+#define BUN_PATH_RESULT (1u << 8)
+static unsigned bun_path_args(long nr) {
     switch (nr) {
+    case 17:  // getcwd
+        return BUN_PATH_RESULT;
+    case 78:  // readlinkat
+        return (1u << 1) | BUN_PATH_RESULT;
+    case 5:   // setxattr
+    case 6:   // lsetxattr
+    case 8:   // getxattr
+    case 9:   // lgetxattr
+    case 11:  // listxattr
+    case 12:  // llistxattr
+    case 14:  // removexattr
+    case 15:  // lremovexattr
+    case 43:  // statfs
+    case 45:  // truncate
+    case 49:  // chdir
+    case 51:  // chroot
+        return 1u << 0;
+    case 27:  // inotify_add_watch
+    case 33:  // mknodat
+    case 34:  // mkdirat
+    case 35:  // unlinkat
     case 48:  // faccessat
-    case 56:  // openat
-    case 79:  // fstatat
     case 53:  // fchmodat
+    case 54:  // fchownat
+    case 56:  // openat
+    case 79:  // newfstatat
+    case 88:  // utimensat
+    case 264: // name_to_handle_at
+    case 291: // statx
     case 437: // openat2
-        return 1;
+    case 439: // faccessat2
+    case 452: // fchmodat2
+        return 1u << 1;
+    case 36:  // symlinkat: the link's contents are left as they are
+        return 1u << 2;
+    case 37:  // linkat
+    case 38:  // renameat
+    case 276: // renameat2
+        return (1u << 1) | (1u << 3);
     default:
         return 0;
     }
 }
 
-// Whether the instruction at the call site of a "mov x8, ..." before `svc` is one of the brk
-// sites this code wrote (the brk replaced the svc).
-static int bun_site_is_patched(int fd, uint64_t site_off) {
-    unsigned char w[4];
-    if (pread(fd, w, 4, (off_t)site_off) != 4) return 0;
-    uint32_t insn = rd32(w);
-    return (insn & 0xffe0001f) == 0xd4200000u && ((insn >> 5) & 0xffff) == CORTEX_BUN_BRK_IMM;
+// Set when every call of the program's own code with a path maps it (getcwd and readlinkat then
+// answer with the rootfs's paths, as the C library's functions do)
+static int g_raw_syscalls_mapped = 0;
+
+static long bun_map_path_arg(long arg, char *buf, size_t bufsz) {
+    const char *p = (const char *)arg;
+    if (!p || p[0] != '/') return arg; // relative: the working directory is the real one already
+    return (long)rewrite_path_in_root(p, buf, bufsz);
 }
 
-static uint32_t bun_brk_insn(void) {
-    return 0xd4200000u | (CORTEX_BUN_BRK_IMM << 5);
-}
-
-// The raw path-carrying system-call sites of a bun binary: their file offsets (the svc), and how
-// many there are. -1 when out of memory.
-static int bun_find_sites(int fd, const struct go_ph *ph, int n, uint64_t *offs, int max) {
-    int found = 0;
-    enum { CHUNK = 1 << 20, KEEP = 128 };
-    unsigned char *buf = (unsigned char *)malloc(CHUNK + KEEP);
-    if (!buf) return -1;
-    for (int i = 0; i < n; i++) {
-        if (ph[i].type != 1 /* PT_LOAD */ || !(ph[i].flags & GO_PF_X) || ph[i].filesz == 0) continue;
-        uint64_t pos = 0;
-        while (pos < ph[i].filesz) {
-            uint64_t want = ph[i].filesz - pos;
-            if (want > CHUNK + KEEP) want = CHUNK + KEEP;
-            ssize_t got = pread(fd, buf, (size_t)want, (off_t)(ph[i].offset + pos));
-            if (got <= KEEP) break;
-            for (ssize_t o = 0; o + 4 <= got; o += 4) {
-                uint32_t insn = rd32(buf + o);
-                uint32_t nr = 0;
-                int reg = 0;
-                uint32_t rm = 31;
-                if ((insn & 0x7fe0001f) == 0x52800008u) { // movz x8/w8, #nr
-                    nr = (insn >> 5) & 0xffff;
-                } else if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) { // mov x8, xM
-                    reg = 1;
-                    rm = (insn >> 16) & 0x1f;
-                } else if ((insn & 0xffe0ffe0u) == 0x2a0003e0u) { // mov w8, wM
-                    reg = 1;
-                    rm = (insn >> 16) & 0x1f;
-                } else {
-                    continue;
-                }
-                ssize_t limit = o + 4 + 4 * CORTEX_STATIC_WINDOW;
-                if (limit > got - 4) limit = got - 4;
-                for (ssize_t s = o + 4; s <= limit; s += 4) {
-                    uint32_t next = rd32(buf + s);
-                    // The site's instruction: a plain "svc #0", or the "brk" of an earlier patch
-                    // (which the disabled mode takes out again).
-                    if (next == 0xd4000001u || next == bun_brk_insn()) {
-                        uint32_t the_nr = nr != 0 ? nr : (reg ? rust_backtrace_nr(fd, ph[i].offset + pos + (uint64_t)o, rm) : 0);
-                        if (!bun_path_syscall(the_nr)) break;
-                        uint64_t site_off = ph[i].offset + pos + (uint64_t)s;
-                        // Several "mov x8, xM" instructions before one "svc" each record the same
-                        // site: keep it once.
-                        if (found > 0 && offs[found - 1] == site_off) break;
-                        if (found < max) offs[found] = site_off;
-                        found++;
-                        break;
-                    }
-                    if (a64_ends_syscall_window(next)) break;
+// The call of a patched "svc #0" (from cortex_bun_slow, below), with its arguments and number as
+// they were in x0-x5 and x8. Returns what the kernel returned, -errno on failure, as "svc" does.
+__attribute__((visibility("hidden"), used)) long cortex_bun_raw_syscall(long a0, long a1, long a2, long a3, long a4,
+                                                                        long a5, long nr) {
+    char b0[PATH_MAX], b1[PATH_MAX];
+    unsigned args = bun_path_args(nr);
+    int saved_errno = errno;
+    long link_path = a1;
+    if (args && g_cortex_root_len > 0) {
+        char *buf = b0;
+        if (args & (1u << 0)) { a0 = bun_map_path_arg(a0, buf, PATH_MAX); buf = b1; }
+        if (args & (1u << 1)) { a1 = bun_map_path_arg(a1, buf, PATH_MAX); buf = b1; }
+        if (args & (1u << 2)) a2 = bun_map_path_arg(a2, buf, PATH_MAX);
+        if (args & (1u << 3)) a3 = bun_map_path_arg(a3, b1, PATH_MAX);
+    }
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    register long x8 __asm__("x8") = nr;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+    long r = x0;
+    if ((args & BUN_PATH_RESULT) && r > 0 && g_cortex_root_len > 0 && __atomic_load_n(&g_raw_syscalls_mapped, __ATOMIC_RELAXED)) {
+        if (nr == 78) {
+            r = postprocess_readlink((const char *)link_path, (char *)a2, r);
+        } else if (nr == 17) {
+            // getcwd: the length with its NUL; the path of the rootfs as getcwd() gives it (fileops.c)
+            char *cwd = (char *)a0;
+            size_t rlen = rootfs_prefix_len(cwd);
+            if (rlen > 0) {
+                const char *sub = cwd + rlen;
+                if (sub[0] == '\0') {
+                    cwd[0] = '/';
+                    cwd[1] = '\0';
+                    r = 2;
+                } else if (!is_android_host_path(sub)) {
+                    size_t n = strlen(sub);
+                    memmove(cwd, sub, n + 1);
+                    r = (long)n + 1;
                 }
             }
-            if (pos + (uint64_t)got >= ph[i].filesz) break;
-            pos += (uint64_t)got - (KEEP - 4);
         }
     }
-    free(buf);
-    return found;
+    errno = saved_errno;
+    return r;
 }
 
-// Patches the raw path-carrying call sites of a bun binary to the trap the SIGTRAP handler
-// answers, or takes the traps out again (CORTEX_NO_BUN=1). Returns 1 when the file changed,
-// 0 when there was nothing to do, -1 when the file could not be changed (it runs as it is).
-static int prepare_bun_program(int fd, const char *path, const struct stat *st) {
-    struct go_ph ph[GO_MAX_PH];
-    uint16_t etype = 0, machine = 0;
-    int n = go_read_phdrs(fd, ph, &etype, &machine);
-    if (n < 0) return -1;
-    if (machine != EM_AARCH64 || (etype != GO_ET_EXEC && etype != GO_ET_DYN)) return 0;
-    // The trap is answered by the preloaded hook: only a dynamic binary has it (bun is).
-    int has_interp = 0;
-    for (int i = 0; i < n && !has_interp; i++) has_interp = ph[i].type == 3 /* PT_INTERP */;
-    if (!has_interp) return 0;
+// Entered from the code put next to the program (cortex_patch_bun_syscalls) with x9 free (the site's stub keeps
+// it) and the return address in x30. Keeps every register but x0: the code around a "svc" counts on
+// them, the vector registers and the flags included.
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".type cortex_bun_slow, %function\n"
+    "cortex_bun_slow:\n"
+    "    sub sp, sp, #704\n"
+    "    stp x1, x2, [sp, #0]\n"
+    "    stp x3, x4, [sp, #16]\n"
+    "    stp x5, x6, [sp, #32]\n"
+    "    stp x7, x8, [sp, #48]\n"
+    "    stp x10, x11, [sp, #64]\n"
+    "    stp x12, x13, [sp, #80]\n"
+    "    stp x14, x15, [sp, #96]\n"
+    "    stp x16, x17, [sp, #112]\n"
+    "    stp x18, x29, [sp, #128]\n"
+    "    mrs x9, nzcv\n"
+    "    stp x30, x9, [sp, #144]\n"
+    "    mrs x9, fpsr\n"
+    "    mrs x10, fpcr\n"
+    "    stp x9, x10, [sp, #160]\n"
+    "    stp q0, q1, [sp, #192]\n"
+    "    stp q2, q3, [sp, #224]\n"
+    "    stp q4, q5, [sp, #256]\n"
+    "    stp q6, q7, [sp, #288]\n"
+    "    stp q8, q9, [sp, #320]\n"
+    "    stp q10, q11, [sp, #352]\n"
+    "    stp q12, q13, [sp, #384]\n"
+    "    stp q14, q15, [sp, #416]\n"
+    "    stp q16, q17, [sp, #448]\n"
+    "    stp q18, q19, [sp, #480]\n"
+    "    stp q20, q21, [sp, #512]\n"
+    "    stp q22, q23, [sp, #544]\n"
+    "    stp q24, q25, [sp, #576]\n"
+    "    stp q26, q27, [sp, #608]\n"
+    "    stp q28, q29, [sp, #640]\n"
+    "    stp q30, q31, [sp, #672]\n"
+    "    mov x6, x8\n"
+    "    bl cortex_bun_raw_syscall\n"
+    "    ldp q0, q1, [sp, #192]\n"
+    "    ldp q2, q3, [sp, #224]\n"
+    "    ldp q4, q5, [sp, #256]\n"
+    "    ldp q6, q7, [sp, #288]\n"
+    "    ldp q8, q9, [sp, #320]\n"
+    "    ldp q10, q11, [sp, #352]\n"
+    "    ldp q12, q13, [sp, #384]\n"
+    "    ldp q14, q15, [sp, #416]\n"
+    "    ldp q16, q17, [sp, #448]\n"
+    "    ldp q18, q19, [sp, #480]\n"
+    "    ldp q20, q21, [sp, #512]\n"
+    "    ldp q22, q23, [sp, #544]\n"
+    "    ldp q24, q25, [sp, #576]\n"
+    "    ldp q26, q27, [sp, #608]\n"
+    "    ldp q28, q29, [sp, #640]\n"
+    "    ldp q30, q31, [sp, #672]\n"
+    "    ldp x9, x10, [sp, #160]\n"
+    "    msr fpsr, x9\n"
+    "    msr fpcr, x10\n"
+    "    ldp x30, x9, [sp, #144]\n"
+    "    msr nzcv, x9\n"
+    "    ldp x1, x2, [sp, #0]\n"
+    "    ldp x3, x4, [sp, #16]\n"
+    "    ldp x5, x6, [sp, #32]\n"
+    "    ldp x7, x8, [sp, #48]\n"
+    "    ldp x10, x11, [sp, #64]\n"
+    "    ldp x12, x13, [sp, #80]\n"
+    "    ldp x14, x15, [sp, #96]\n"
+    "    ldp x16, x17, [sp, #112]\n"
+    "    ldp x18, x29, [sp, #128]\n"
+    "    add sp, sp, #704\n"
+    "    ret\n"
+    ".size cortex_bun_slow, .-cortex_bun_slow\n");
 
-    enum { BUN_MAX_SITES = 4096 };
-    uint64_t *offs = (uint64_t *)malloc((size_t)BUN_MAX_SITES * sizeof(uint64_t));
-    if (!offs) return -1;
-    int ns = bun_find_sites(fd, ph, n, offs, BUN_MAX_SITES);
-    if (ns < 0) {
-        free(offs);
+extern char cortex_bun_slow[] __attribute__((visibility("hidden")));
+
+#define BUN_MAX_SITES 20000
+#define BUN_B_RANGE ((uintptr_t)128 << 20)
+
+// The number of the call a "svc #0" at `a` makes: the "mov w8/x8, #nr" before it, when the last
+// instruction before it with x8 for its first register is one (and is not far), else -1
+static long bun_site_nr(uintptr_t a, uintptr_t start) {
+    for (int k = 1; k <= 8 && a - 4 * (uintptr_t)k >= start; k++) {
+        uint32_t w = *(const uint32_t *)(a - 4 * (uintptr_t)k);
+        if ((w & 0x1fu) != 8) continue; // not to x8
+        if ((w & 0x7fe0001fu) == 0x52800008u) return (long)((w >> 5) & 0xffffu); // movz w8/x8, #imm
         return -1;
     }
+    return -1;
+}
 
-    int wfd = -1, made_writable = 0, changed = 0, rc = 0;
-    unsigned char word[4];
-    if (bun_trap_disabled()) {
-        for (int i = 0; i < ns; i++) {
-            if (!bun_site_is_patched(fd, offs[i])) continue;
-            if (wfd < 0) {
-                wfd = go_open_for_write(fd, st, path, &made_writable);
-                if (wfd < 0) {
-                    rc = -1;
-                    break;
-                }
-            }
-            wr32(word, 0xd4000001u); // svc #0
-            if (go_pwrite_all(wfd, word, 4, offs[i]) != 0) {
-                rc = -1;
+static int bun_near(uintptr_t from, uintptr_t to) {
+    return (to >= from ? to - from : from - to) < BUN_B_RANGE - 4096;
+}
+
+static uint32_t bun_b(uintptr_t from, uintptr_t to, uint32_t op) {
+    return op | (uint32_t)(((intptr_t)(to - from) >> 2) & 0x3ffffff);
+}
+
+struct bun_image {
+    uintptr_t lo, hi;     // the code: from its first to its last byte
+    uintptr_t base, end;  // all of the program's segments
+    int found;
+    int go;               // it has Go's build-ID note
+    // the executable segments as they are in memory, and where they are in the file
+    struct { uintptr_t start; uint64_t off, filesz; } seg[16];
+    int nseg;
+};
+
+static int bun_image_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct bun_image *im = (struct bun_image *)data;
+    im->lo = UINTPTR_MAX;
+    im->base = UINTPTR_MAX;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD) continue;
+        uintptr_t s = info->dlpi_addr + ph->p_vaddr, e = s + ph->p_memsz;
+        if (s < im->base) im->base = s;
+        if (e > im->end) im->end = e;
+        if (!(ph->p_flags & PF_X) || (ph->p_flags & PF_W)) continue;
+        if (s < im->lo) im->lo = s;
+        if (s + ph->p_filesz > im->hi) im->hi = s + ph->p_filesz;
+        if (im->nseg < (int)(sizeof(im->seg) / sizeof(im->seg[0]))) {
+            im->seg[im->nseg].start = s;
+            im->seg[im->nseg].off = ph->p_offset;
+            im->seg[im->nseg].filesz = ph->p_filesz;
+            im->nseg++;
+        }
+    }
+    // Go's note (after the GNU ones when the system's linker made the program: cgo), in memory when a
+    // loaded segment holds it
+    for (int i = 0; i < info->dlpi_phnum && !im->go; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_NOTE || ph->p_filesz < 16) continue;
+        int loaded = 0;
+        for (int j = 0; j < info->dlpi_phnum; j++) {
+            const ElfW(Phdr) *l = &info->dlpi_phdr[j];
+            if (l->p_type == PT_LOAD && ph->p_vaddr >= l->p_vaddr && ph->p_vaddr + ph->p_filesz <= l->p_vaddr + l->p_filesz) loaded = 1;
+        }
+        if (!loaded) continue;
+        const unsigned char *n = (const unsigned char *)(info->dlpi_addr + ph->p_vaddr);
+        for (size_t at = 0; at + 16 <= ph->p_filesz && at < 4096;) {
+            uint32_t namesz, descsz;
+            memcpy(&namesz, n + at, 4);
+            memcpy(&descsz, n + at + 4, 4);
+            if ((namesz == 3 || namesz == 4) && memcmp(n + at + 12, "Go\0", 3) == 0) {
+                im->go = 1;
                 break;
             }
-            changed = 1;
+            if (namesz > 256 || descsz > 4096) break;
+            at += 12 + ((namesz + 3) & ~3u) + ((descsz + 3) & ~3u);
         }
-        goto done;
     }
+    im->found = im->lo < im->hi;
+    return 1; // the first object is the program
+}
 
-    for (int i = 0; i < ns; i++) {
-        if (bun_site_is_patched(fd, offs[i])) continue;
-        if (wfd < 0) {
-            wfd = go_open_for_write(fd, st, path, &made_writable);
-            if (wfd < 0) {
-                rc = -1; // ETXTBSY: the program is running right now, patched at its next start
+// Memory for the stubs within a branch's reach of every site in [lo, hi): right below the program, or
+// after it (the data of a single executable can be too long for that: opencode's is 100 MB)
+static uintptr_t bun_stub_area(const struct bun_image *im, size_t size, size_t pagesz) {
+    const uintptr_t step = (uintptr_t)1 << 20;
+    for (int k = 0; k < 32; k++) {
+        uintptr_t cand[2];
+        cand[0] = im->base > (uintptr_t)k * step + size ? ((im->base - (uintptr_t)k * step - size) & ~(uintptr_t)(pagesz - 1)) : 0;
+        cand[1] = ((im->end + pagesz - 1) & ~(uintptr_t)(pagesz - 1)) + (uintptr_t)k * step;
+        for (int c = 0; c < 2; c++) {
+            uintptr_t a = cand[c];
+            if (a < 0x10000 || !bun_near(im->lo, a) || !bun_near(im->hi, a) || !bun_near(im->lo, a + size) ||
+                !bun_near(im->hi, a + size))
+                continue;
+            void *m = mmap((void *)a, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (m == MAP_FAILED) continue;
+            if ((uintptr_t)m == a) return a;
+            munmap(m, size); // a kernel without MAP_FIXED_NOREPLACE put it elsewhere
+        }
+    }
+    return 0;
+}
+
+// Replaces the page at `page` by a copy of its own with the words of the sites in it changed
+static int bun_patch_page(uintptr_t page, size_t pagesz, const uintptr_t *sites, const uint32_t *words, size_t n) {
+    void *copy = mmap(NULL, pagesz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (copy == MAP_FAILED) return 0;
+    memcpy(copy, (const void *)page, pagesz);
+    for (size_t i = 0; i < n; i++) *(uint32_t *)((uintptr_t)copy + (sites[i] - page)) = words[i];
+    __builtin___clear_cache((char *)copy, (char *)copy + pagesz);
+    if (mprotect(copy, pagesz, PROT_READ | PROT_EXEC) != 0 ||
+        mremap(copy, pagesz, pagesz, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)page) == MAP_FAILED) {
+        munmap(copy, pagesz);
+        return 0;
+    }
+    __builtin___clear_cache((char *)page, (char *)page + pagesz);
+    return 1;
+}
+
+// Where the sites of a program are (see above): the extended attribute of its file
+#define RAW_XATTR "user.cortex.rawsvc"
+#define RAW_CACHE_MAX 640
+#define RAW_CACHE_SCAN 0xffffffffu // too many to keep: looked for at every start
+struct raw_cache {
+    char magic[4];     // "CRS1": the calls handled (bun_path_args) and how sites are found
+    uint32_t count;    // the sites, or RAW_CACHE_SCAN
+    int64_t size, mtime_sec, mtime_nsec;
+    uint32_t off[RAW_CACHE_MAX]; // each one's address minus the start of the code
+};
+#define RAW_CACHE_HEAD (sizeof(struct raw_cache) - RAW_CACHE_MAX * sizeof(uint32_t))
+
+// The program's file, from the mapping that holds its code (/proc/self/maps)
+static int raw_open_program(uintptr_t addr) {
+    int mfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (mfd < 0) return -1;
+    char buf[8192 + PATH_MAX];
+    size_t have = 0;
+    int fd = -1, done = 0;
+    while (!done) {
+        ssize_t k = read(mfd, buf + have, sizeof(buf) - 1 - have);
+        if (k <= 0) done = 1; else have += (size_t)k;
+        buf[have] = '\0';
+        char *line = buf, *nl;
+        while ((nl = strchr(line, '\n')) != NULL || (done && *line)) {
+            if (nl) *nl = '\0';
+            unsigned long lo = 0, hi = 0;
+            char *path = strchr(line, '/');
+            if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && addr >= lo && addr < hi) {
+                if (path) fd = open(path, O_RDONLY | O_CLOEXEC);
+                done = 1;
                 break;
             }
+            if (!nl) { line += strlen(line); break; }
+            line = nl + 1;
         }
-        wr32(word, bun_brk_insn());
-        if (go_pwrite_all(wfd, word, 4, offs[i]) != 0) {
-            rc = -1;
-            break;
-        }
-        changed = 1;
+        if (done) break;
+        size_t rest = have - (size_t)(line - buf);
+        memmove(buf, line, rest);
+        have = rest;
+        if (have >= sizeof(buf) - 1) have = 0; // a line longer than the buffer
     }
+    close(mfd);
+    return fd;
+}
 
-done:
-    free(offs);
-    if (wfd >= 0) {
-        const struct timespec times[2] = { st->st_atim, st->st_mtim };
-        futimens(wfd, times);
-        close(wfd);
+// ---- The traps of this port's first design of the Bun support ---------------------------------
+// Before this build the hook changed the "svc #0" of Bun's raw path-carrying calls in the program's
+// FILE to "brk #1000" and answered the traps with a SIGTRAP handler; it wrote "brk #0x3e8" into
+// every Bun binary it started (opencode: 328 sites). The handler is gone with that design, so such
+// a site would end the program with SIGTRAP: at a program's first start under this build the traps
+// are found (they are looked for only where the sites are looked for, once per file), the calls
+// that Bun's code makes with a path are the sites they were before (redirected to the stubs, in
+// memory), every other one gets its "svc #0" back in memory, and the file gets all of them back, so
+// that the next start finds a clean one. "brk #1000" is none of Bun's own (0, 1, 0x8968, 0xc471),
+// and a site is only taken for one of ours with an instruction that writes x8 within 16 before it,
+// as that design found its sites.
+#define BUN_OLD_TRAP 0xd4207d00u // brk #0x3e8
+#define BUN_SVC 0xd4000001u      // svc #0
+#define BUN_OLD_MAX 4096         // that design kept at most 4096 sites
+#define BUN_OLD_WINDOW 16        // instructions it looked for the "svc" after the "mov"
+
+// The number of the call a trap stands for: the "mov w8/x8, #nr" before it; -2 for a number that
+// came from a register ("mov x8, xM": a call whose number is not known here); -1 when nothing
+// writes x8 before it within the window, or another call or a branch is in the way: the program's
+// own trap, not one of ours.
+static long bun_old_trap_nr(uintptr_t a, uintptr_t start) {
+    for (int k = 1; k <= BUN_OLD_WINDOW; k++) {
+        if (a < start + 4 * (uintptr_t)k) break;
+        uint32_t w = *(const uint32_t *)(a - 4 * (uintptr_t)k);
+        if (w == BUN_SVC) return -1;                                                   // another call's site
+        if ((w & 0x7c000000u) == 0x14000000u || (w & 0xfe000000u) == 0xd6000000u) return -1; // b, bl; br, blr, ret
+        if ((w & 0x1fu) != 8) continue;                                                // not to x8
+        if ((w & 0x7fe0001fu) == 0x52800008u) return (long)((w >> 5) & 0xffffu);        // movz w8/x8, #nr
+        return -2;
     }
+    return -1;
+}
+
+// Where the 4 bytes at `a` (in the code) are in the program's file
+static int bun_addr_to_off(const struct bun_image *im, uintptr_t a, uint64_t *off) {
+    for (int i = 0; i < im->nseg; i++) {
+        if (a >= im->seg[i].start && a + 4 <= im->seg[i].start + im->seg[i].filesz) {
+            *off = im->seg[i].off + (uint64_t)(a - im->seg[i].start);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The traps back to "svc #0" in the program's file (see above). The times are kept, as the first
+// design kept them. Not done when the file cannot be written now (it is being executed by another
+// process: ETXTBSY; not ours): the traps are then taken out of this process's memory only, and
+// looked for again at the next start (the cache below is not valid for a file that still has them).
+static void bun_restore_traps_in_file(int fd, const struct stat *st, const struct bun_image *im,
+                                      const uintptr_t *addrs, size_t n) {
+    char link[48];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    int made_writable = 0;
+    int wfd = open(link, O_WRONLY | O_CLOEXEC);
+    if (wfd < 0 && errno == EACCES && fchmod(fd, (st->st_mode | S_IWUSR) & 07777) == 0) {
+        made_writable = 1;
+        wfd = open(link, O_WRONLY | O_CLOEXEC);
+    }
+    if (wfd < 0) return;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t off;
+        uint32_t have = 0;
+        if (!bun_addr_to_off(im, addrs[i], &off)) continue;
+        if (pread(fd, &have, 4, (off_t)off) != 4 || have != BUN_OLD_TRAP) continue; // not what the memory says: left alone
+        uint32_t svc = BUN_SVC;
+        (void)!pwrite(wfd, &svc, 4, (off_t)off);
+    }
+    const struct timespec times[2] = { st->st_atim, st->st_mtim };
+    futimens(wfd, times);
+    close(wfd);
     if (made_writable) fchmod(fd, st->st_mode & 07777);
-    if (rc != 0) return -1;
-    return changed ? 1 : 0;
 }
 
-// Runs before every start of a bun binary (see prepare_static_program_ex() for the marker).
-static int prepare_bun_syscalls(const char *path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
+static int raw_is_site(uintptr_t a, uintptr_t start) {
+    if (*(const uint32_t *)a != 0xd4000001u) return 0;
+    long nr = bun_site_nr(a, start);
+    return nr >= 0 && bun_path_args(nr);
+}
+
+static void cortex_patch_raw_syscalls(void) {
+    const char *off = cortex_libc_getenv("CORTEX_RAW_PATHS");
+    if (off && strcmp(off, "0") == 0) return;
+    off = cortex_libc_getenv("CORTEX_BUN_RAW_PATHS");
+    if (off && strcmp(off, "0") == 0) return;
+    if (g_cortex_root_len == 0) return;
+    struct bun_image im = { 0 };
+    dl_iterate_phdr(bun_image_cb, &im);
+    if (!im.found || im.go) return;
+    int is_bun = cortex_is_bun_program();
+
+    size_t pagesz = (size_t)sysconf(_SC_PAGESIZE);
+    if (pagesz < 4096 || (pagesz & (pagesz - 1))) return;
+    uintptr_t start = (im.lo + 3) & ~(uintptr_t)3;
+
+    // What the program's file says, when it is the file as it was looked through
+    struct raw_cache *cache = mmap(NULL, sizeof(struct raw_cache), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (cache == MAP_FAILED) return;
+    int fd = raw_open_program(start);
     struct stat st;
-    char marker[PATH_MAX + 96], seen[PATH_MAX + 96];
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
-        return -1;
+    int have_st = fd >= 0 && fstat(fd, &st) == 0;
+    int cached = 0;
+    if (have_st) {
+        ssize_t n = fgetxattr(fd, RAW_XATTR, cache, sizeof(*cache));
+        cached = n >= (ssize_t)RAW_CACHE_HEAD && memcmp(cache->magic, "CRS1", 4) == 0 && cache->size == (int64_t)st.st_size &&
+                 cache->mtime_sec == (int64_t)st.st_mtim.tv_sec && cache->mtime_nsec == (int64_t)st.st_mtim.tv_nsec &&
+                 (cache->count == RAW_CACHE_SCAN || (cache->count <= RAW_CACHE_MAX && n == (ssize_t)(RAW_CACHE_HEAD + cache->count * 4)));
     }
-    static_marker(&st, marker, sizeof(marker));
-    ssize_t seen_len = fgetxattr(fd, CORTEX_STATIC_XATTR, seen, sizeof(seen) - 1);
-    if (seen_len > 0) {
-        seen[seen_len] = '\0';
-        if (strcmp(seen, marker) == 0 && !bun_trap_disabled()) {
-            close(fd);
-            return 0;
+    if (cached && cache->count == 0) {
+        if (fd >= 0) close(fd);
+        munmap(cache, sizeof(*cache));
+        return;
+    }
+
+    size_t nsites = 0, nold = 0;
+    uintptr_t *sites = mmap(NULL, BUN_MAX_SITES * (sizeof(uintptr_t) + sizeof(uint32_t)) +
+                                  BUN_OLD_MAX * (sizeof(uintptr_t) + sizeof(uint32_t)),
+                            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (sites == MAP_FAILED) {
+        if (fd >= 0) close(fd);
+        munmap(cache, sizeof(*cache));
+        return;
+    }
+    uint32_t *words = (uint32_t *)(sites + BUN_MAX_SITES);
+    // the traps of the first design: where they are, and their calls' numbers (-2: not known)
+    uintptr_t *old = (uintptr_t *)(words + BUN_MAX_SITES);
+    uint32_t *old_nr = (uint32_t *)(old + BUN_OLD_MAX);
+    if (cached && cache->count != RAW_CACHE_SCAN) {
+        for (uint32_t i = 0; i < cache->count; i++) {
+            uintptr_t a = start + cache->off[i];
+            if ((a & 3) || a < start || a + 4 > im.hi || !raw_is_site(a, start)) {
+                cached = 0; // not what was found: look again
+                nsites = 0;
+                break;
+            }
+            sites[nsites++] = a;
         }
     }
-    int rc = prepare_bun_program(fd, path, &st);
-    if (rc >= 0) {
-        struct stat after;
-        if (fstat(fd, &after) == 0) static_marker(&after, marker, sizeof(marker));
-        fsetxattr(fd, CORTEX_STATIC_XATTR, marker, strlen(marker), 0);
+    if (!cached || cache->count == RAW_CACHE_SCAN) {
+        nsites = 0;
+        nold = 0;
+        for (uintptr_t a = start; a + 4 <= im.hi; a += 4) {
+            uint32_t w = *(const uint32_t *)a;
+            if (w == BUN_OLD_TRAP) {
+                long nr = bun_old_trap_nr(a, start);
+                if (nr == -1 || nold == BUN_OLD_MAX) continue;
+                old[nold] = a;
+                old_nr[nold] = (uint32_t)nr;
+                nold++;
+                if (nr >= 0 && bun_path_args(nr)) {
+                    if (nsites == BUN_MAX_SITES) { nsites = 0; break; }
+                    sites[nsites++] = a; // a path-carrying call: a site as before the trap
+                }
+                continue;
+            }
+            if (w != BUN_SVC || !raw_is_site(a, start)) continue;
+            if (nsites == BUN_MAX_SITES) { nsites = 0; break; }
+            sites[nsites++] = a;
+        }
     }
-    close(fd);
-    return rc;
+    // (a file with more traps than that design kept is left as it is: nold stops at BUN_OLD_MAX, and
+    // the rest of its traps end the program, as they would have without this)
+    // The file first: the pages read above keep their traps in this process, which they are taken
+    // out of below, and the cache holds the file's size and time (kept by the restore)
+    if (nold > 0 && have_st) bun_restore_traps_in_file(fd, &st, &im, old, nold);
+    if (!cached && have_st) {
+        memcpy(cache->magic, "CRS1", 4);
+        cache->size = (int64_t)st.st_size;
+        cache->mtime_sec = (int64_t)st.st_mtim.tv_sec;
+        cache->mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+        cache->count = nsites <= RAW_CACHE_MAX ? (uint32_t)nsites : RAW_CACHE_SCAN;
+        for (size_t i = 0; i < nsites && i < RAW_CACHE_MAX; i++) cache->off[i] = (uint32_t)(sites[i] - start);
+        size_t len = RAW_CACHE_HEAD + (cache->count == RAW_CACHE_SCAN ? 0 : cache->count * 4);
+        fsetxattr(fd, RAW_XATTR, cache, len, 0); // a file of someone else's, or no extended attributes: next time again
+    }
+    if (fd >= 0) close(fd);
+    munmap(cache, sizeof(*cache));
+
+    // A stub per site: keep x9 and x30, go to the code below, take them back, go on after the "svc"
+    //   stp x9, x30, [sp, #-16]! ; bl dispatch ; ldp x9, x30, [sp], #16 ; b site+4
+    // dispatch: whether x8 is a call with a path (the bitmap; the flags are not touched), else the call
+    //   lsr x9, x8, #9 ; cbnz x9, plain ; str x10, [sp, #-16]! ; lsr x9, x8, #6 ; adr x10, bitmap
+    //   ldr x10, [x10, x9, lsl #3] ; lsrv x10, x10, x8 ; tbnz x10, #0, slow ; ldr x10, [sp], #16
+    //   plain: svc #0 ; ret
+    //   slow: ldr x10, [sp], #16 ; ldr x9, slow_addr ; br x9
+    // In this process's memory, the traps of calls that carry no path (or whose number is not
+    // known) are the plain calls again; the others are sites below
+    for (size_t i = 0; i < nold; i++) {
+        if (old_nr[i] < 0x80000000u && bun_path_args(old_nr[i])) continue;
+        uint32_t svc = BUN_SVC;
+        bun_patch_page(old[i] & ~(uintptr_t)(pagesz - 1), pagesz, &old[i], &svc, 1);
+    }
+    size_t size = (160 + nsites * 16 + pagesz - 1) & ~(pagesz - 1);
+    uintptr_t area = nsites ? bun_stub_area(&im, size, pagesz) : 0;
+    if (!area) {
+        munmap(sites, BUN_MAX_SITES * (sizeof(uintptr_t) + sizeof(uint32_t)) + BUN_OLD_MAX * (sizeof(uintptr_t) + sizeof(uint32_t)));
+        return;
+    }
+    // The dispatch code at area (bitmap at area + 64, cortex_bun_slow's address at area + 144)
+    static const uint32_t dispatch_code[14] = {
+        0xd349fd09u, // lsr x9, x8, #9
+        0xb5000109u, // cbnz x9, plain
+        0xf81f0feau, // str x10, [sp, #-16]!
+        0xd346fd09u, // lsr x9, x8, #6
+        0x1000018au, // adr x10, bitmap
+        0xf869794au, // ldr x10, [x10, x9, lsl #3]
+        0x9ac8254au, // lsr x10, x10, x8
+        0x3700008au, // tbnz w10, #0, slow
+        0xf84107eau, // ldr x10, [sp], #16
+        0xd4000001u, // plain: svc #0
+        0xd65f03c0u, // ret
+        0xf84107eau, // slow: ldr x10, [sp], #16
+        0x58000309u, // ldr x9, slow_addr
+        0xd61f0120u, // br x9
+    };
+    uintptr_t dispatch = area;
+    memcpy((void *)area, dispatch_code, sizeof(dispatch_code));
+    uint64_t *bitmap = (uint64_t *)(area + 64);
+    for (long nr = 0; nr < 512; nr++)
+        if (bun_path_args(nr)) bitmap[nr >> 6] |= (uint64_t)1 << (nr & 63);
+    *(uint64_t *)(area + 144) = (uint64_t)(uintptr_t)cortex_bun_slow;
+    uintptr_t s = area + 160;
+    for (size_t i = 0; i < nsites; i++, s += 16) {
+        uint32_t *st = (uint32_t *)s;
+        st[0] = 0xa9bf7be9u; // stp x9, x30, [sp, #-16]!
+        st[1] = bun_b(s + 4, dispatch, 0x94000000u);
+        st[2] = 0xa8c17be9u; // ldp x9, x30, [sp], #16
+        st[3] = bun_b(s + 12, sites[i] + 4, 0x14000000u);
+        words[i] = bun_b(sites[i], s, 0x14000000u);
+    }
+    __builtin___clear_cache((char *)area, (char *)area + size);
+    if (mprotect((void *)area, size, PROT_READ | PROT_EXEC) != 0) {
+        munmap((void *)area, size);
+        munmap(sites, BUN_MAX_SITES * (sizeof(uintptr_t) + sizeof(uint32_t)) + BUN_OLD_MAX * (sizeof(uintptr_t) + sizeof(uint32_t)));
+        return;
+    }
+    // Page by page: each one is whole at every moment, the old or the new
+    int all = 1;
+    for (size_t i = 0; i < nsites;) {
+        uintptr_t page = sites[i] & ~(uintptr_t)(pagesz - 1);
+        size_t j = i;
+        while (j < nsites && (sites[j] & ~(uintptr_t)(pagesz - 1)) == page) j++;
+        if (!bun_patch_page(page, pagesz, sites + i, words + i, j - i)) all = 0;
+        i = j;
+    }
+    // The program sees the rootfs's paths only when every call maps them; else it keeps the real ones,
+    // which all of its calls understand (cortex_bun_real_paths())
+    if (all) {
+        __atomic_store_n(&g_raw_syscalls_mapped, 1, __ATOMIC_RELAXED);
+        if (is_bun) __atomic_store_n(&g_bun_syscalls_mapped, 1, __ATOMIC_RELAXED);
+    }
+    munmap(sites, BUN_MAX_SITES * (sizeof(uintptr_t) + sizeof(uint32_t)) + BUN_OLD_MAX * (sizeof(uintptr_t) + sizeof(uint32_t)));
 }
 
-#endif /* CORTEX_HAVE_GOSYS */
+__attribute__((constructor(104))) static void cortex_raw_syscalls_init(void) {
+    cortex_patch_raw_syscalls();
+}
+
+#endif

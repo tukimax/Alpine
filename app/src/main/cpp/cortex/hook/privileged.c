@@ -147,7 +147,7 @@ int lchown(const char *pathname, uid_t owner, gid_t group) {
 }
 int fchownat(int dirfd, const char *pathname, uid_t owner, gid_t group, int flags) {
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     if (!target) {
         errno = EFAULT;
         return -1;
@@ -168,7 +168,7 @@ int mknodat(int dirfd, const char *pathname, mode_t mode, dev_t dev) {
         return -1;
     }
     char buf[PATH_MAX];
-    const char *target = (pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     // A file type of 0 means a regular file, as in mknod(2), which also fails with EEXIST instead
     // of touching an existing file.
     if (S_ISREG(mode) || (mode & S_IFMT) == 0) {
@@ -200,7 +200,7 @@ int mkfifoat(int dirfd, const char *pathname, mode_t mode) {
         return -1;
     }
     char buf[PATH_MAX];
-    const char *target = (pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     if (orig_mkfifoat) {
         return orig_mkfifoat(dirfd, target, mode);
     }
@@ -471,7 +471,10 @@ static int close_range_part(unsigned int first, unsigned int last, void *flags) 
     return close_range_all(first, last, *(int *)flags);
 }
 
+static void memfd_locks_close_range(unsigned int first, unsigned int last); // memfd_locks.c
+
 int close_range(unsigned int first, unsigned int last, int flags) {
+    if (!(flags & CLOSE_RANGE_CLOEXEC) && first <= last) memfd_locks_close_range(first, last);
     // The translator's memory file must survive close_range() in both modes: a plain close would
     // close it now, and CLOSE_RANGE_CLOEXEC would mark it close-on-exec so the next exec drops it
     // (which broke the translator in every started program, not just this one).

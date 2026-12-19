@@ -6,6 +6,10 @@
 
 static char g_exec_runner[PATH_MAX] = {0};
 
+static char g_real_exe[PATH_MAX] = {0};
+static int g_initialized = 0;
+static void present_process_name(void);
+
 // A fork() made while another thread held one of these leaves it locked in the child forever (the
 // holder does not exist there, and the child's own copy would spin on the next setuid()/link()):
 // the child owns none of the locked state, so reset them. The pthread mutexes are plain
@@ -17,12 +21,9 @@ static void cortex_fork_child(void) {
     memset(&g_hardlinks_lock, 0, sizeof(g_hardlinks_lock));
 }
 
-static char g_real_exe[PATH_MAX] = {0};
-static int g_initialized = 0;
-static void present_process_name(void);
-
 static void init_cortex_hook(void) {
     if (g_initialized) return;
+    cortex_libc_syscall(SYS_getpid, 0); // looks up the C library's syscall() now, before any fork
     static int atfork_registered = 0;
     if (!atfork_registered) {
         atfork_registered = 1;
@@ -54,10 +55,6 @@ static void init_cortex_hook(void) {
     if (curr_exec_runner && curr_exec_runner[0] != '\0') {
         cortex_copy_cstr(g_exec_runner, sizeof(g_exec_runner), curr_exec_runner);
     }
-    // A bun binary and its children: getcwd() and the /proc/self/fd/N readlinks answer the guest
-    // paths (paths.c, fileops.c), while its raw system calls get the mapped paths from the call
-    // sites patched in its file (bun_syscalls.c).
-    g_bun_program = cortex_libc_getenv("CORTEX_BUN") != NULL;
     if (g_cortex_root[0] != '\0') {
         const char *curr_tzdir = cortex_libc_getenv("TZDIR");
         if (!curr_tzdir || curr_tzdir[0] == '\0') {
@@ -207,6 +204,200 @@ static ssize_t handle_proc_self_exe(char *buf, size_t bufsiz) {
     return -1;
 }
 
+// Reads /proc/PID/<name> (NUL-separated entries) into buf; its length, or -1
+static ssize_t read_proc_entries(int pid, const char *name, char *buf, size_t size) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/%s", pid, name);
+    int fd = (int)cortex_libc_syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t have = 0;
+    while (have < size - 1) {
+        ssize_t k = cortex_libc_syscall(SYS_read, fd, buf + have, size - 1 - have);
+        if (k <= 0) break;
+        have += (size_t)k;
+    }
+    cortex_libc_syscall(SYS_close, fd);
+    buf[have] = '\0';
+    return (ssize_t)have;
+}
+
+static int is_ldso_name(const char *path) {
+    const char *b = strrchr(path, '/');
+    b = b ? b + 1 : path;
+    return strncmp(b, "ld-linux", 8) == 0 || strncmp(b, "ld-2.", 5) == 0 ||
+           strncmp(b, "ld-musl", 7) == 0 || strncmp(b, "libc.musl-", 10) == 0;
+}
+
+// /proc/PID/exe of another program of Cortex's (#108). Every one is started through the runner
+// (libcortex-exec.so) and the dynamic ones through the loader as well, so the kernel names one of those for
+// all of them: a program that looks for itself among the running ones by its file (pidof, a
+// daemon's "stop" and "status") found none. The hook's exec code (exec.c) names the program it
+// starts with CORTEX_REAL_EXE in the environment, so that is asked first; then, as upstream does,
+// the program is taken from where the hook gave it to the runner: CORTEX_EXEC_BIN in the
+// environment it started with, or the command line. The command lines of this port:
+//   ld-musl... --preload <hook> --library-path <dirs> --argv0 <name> -- <program> <args>     (exec.c)
+//   ld-musl... --preload <hook> --library-path <dirs> -- <runner> -- <program> <args>        (gosys)
+//   <runner> --library-path <dirs> --argv0 <name> -- <program> <args>                       (the app)
+// Its length in buf as readlink() gives it, or -1 to answer as the kernel does.
+static ssize_t handle_proc_pid_exe(const char *path, char *buf, size_t bufsiz) {
+    if (!path || strncmp(path, "/proc/", 6) != 0 || path[6] < '1' || path[6] > '9') return -1;
+    const char *p = path + 6;
+    int pid = 0;
+    while (*p >= '0' && *p <= '9' && pid < 100000000) pid = pid * 10 + (*p++ - '0');
+    if (strcmp(p, "/exe") != 0 || pid == getpid()) return -1;
+    char real[PATH_MAX];
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/%d/exe", pid);
+    long n = cortex_libc_syscall(SYS_readlinkat, AT_FDCWD, link, real, sizeof(real) - 1);
+    if (n <= 0) return -1;
+    real[n] = '\0';
+    const char *base = strrchr(real, '/');
+    base = base ? base + 1 : real;
+    if (strcmp(base, "libcortex-exec.so") != 0 && !is_ldso_name(real)) return -1;
+
+    char *mem = (char *)malloc(65536);
+    if (!mem) return -1;
+    char prog[PATH_MAX];
+    prog[0] = '\0';
+    ssize_t len = read_proc_entries(pid, "environ", mem, 65536);
+    for (ssize_t i = 0; len > 0 && i < len; i += (ssize_t)strlen(mem + i) + 1) {
+        if (strncmp(mem + i, "CORTEX_REAL_EXE=/", 17) == 0) {
+            snprintf(prog, sizeof(prog), "%s", mem + i + 16);
+            break;
+        }
+        if (strncmp(mem + i, "CORTEX_EXEC_BIN=/", 17) == 0) {
+            if (!is_ldso_name(mem + i + 16)) snprintf(prog, sizeof(prog), "%s", mem + i + 16);
+            break;
+        }
+    }
+    if (prog[0] == '\0' && (len = read_proc_entries(pid, "cmdline", mem, 65536)) > 0) {
+        int idx = 0, skip = 0, options = 1;
+        for (ssize_t i = 0; i < len; i += (ssize_t)strlen(mem + i) + 1, idx++) {
+            const char *a = mem + i;
+            const char *b = strrchr(a, '/');
+            b = b ? b + 1 : a;
+            int is_runner = a[0] == '/' && strcmp(b, "libcortex-exec.so") == 0;
+            if (idx == 0) {
+                if (is_runner || is_ldso_name(a)) continue;
+                if (a[0] == '/') snprintf(prog, sizeof(prog), "%s", a);
+                break;
+            }
+            if (skip) {
+                skip = 0;
+            } else if (options) {
+                if (strcmp(a, "--") == 0) options = 0;
+                else if (a[0] == '-' && a[1] == '-') {
+                    skip = strcmp(a, "--library-path") == 0 || strcmp(a, "--preload") == 0 || strcmp(a, "--audit") == 0 ||
+                           strcmp(a, "--argv0") == 0 || strcmp(a, "--inhibit-rpath") == 0 ||
+                           strcmp(a, "--glibc-hwcaps-prepend") == 0 || strcmp(a, "--glibc-hwcaps-mask") == 0;
+                } else if (is_runner) {
+                    continue; // gosys: the runner stands between the loader's options and its own "--"
+                } else {
+                    // the loader's own options are at their end: what follows is its program
+                    if (a[0] == '/') snprintf(prog, sizeof(prog), "%s", a);
+                    break;
+                }
+            } else if (strcmp(a, "--") == 0 || is_runner) {
+                continue;
+            } else {
+                if (a[0] == '/') snprintf(prog, sizeof(prog), "%s", a);
+                break;
+            }
+        }
+    }
+    free(mem);
+    if (prog[0] != '/') return -1;
+    init_cortex_hook();
+    const char *out = prog;
+    size_t rlen = rootfs_prefix_len(prog);
+    if (rlen > 0) {
+        out = prog + rlen;
+        if (out[0] == '\0') out = "/";
+    }
+    size_t l = strlen(out);
+    if (l > bufsiz) l = bufsiz;
+    memcpy(buf, out, l);
+    return (ssize_t)l;
+}
+
+// How many directories the relative path p climbs above the one it starts from, by name ("../x" 1,
+// "a/../../.." 2), or 0.
+static int relative_path_climb(const char *p) {
+    int depth = 0, lowest = 0;
+    const char *c = p;
+    while (*c) {
+        while (*c == '/') c++;
+        if (!*c) break;
+        const char *e = c;
+        while (*e && *e != '/') e++;
+        size_t n = (size_t)(e - c);
+        if (n == 2 && c[0] == '.' && c[1] == '.') {
+            if (--depth < lowest) lowest = depth;
+        } else if (!(n == 1 && c[0] == '.')) {
+            depth++;
+        }
+        c = e;
+    }
+    return -lowest;
+}
+
+// A relative path whose ".." reach the rootfs's "/" from a directory in the rootfs. Programs work
+// out such paths against the directory as they see it, "/home/cortex/app", while the kernel follows
+// them from the real one, a few directories deeper: gyp's "../../../../../../../data/data/<app>/...",
+// made from the real path of a file in $HOME, ended in a directory under the rootfs and GNU make
+// failed with "No such file or directory" (#98). Such a path is put together with the directory as
+// the program sees it, as an absolute path, and mapped like one; any other is left to the kernel.
+static const char *rewrite_climbing_relative_path(int dirfd, const char *path, char *buffer, size_t bufsize) {
+    if (!path || path[0] == '/' || path[0] == '\0' || !strstr(path, "..")) return path;
+    int climb = relative_path_climb(path);
+    if (climb <= 0) return path;
+    init_cortex_hook();
+    if (g_cortex_root_len == 0) return path;
+    char dir[PATH_MAX];
+    long n;
+    if (dirfd == AT_FDCWD) {
+        n = syscall(SYS_getcwd, dir, sizeof(dir));
+        if (n <= 0) return path;
+        n = (long)strnlen(dir, sizeof(dir));
+    } else {
+        if (dirfd < 0) return path;
+        char link[32];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", dirfd);
+        n = syscall(SYS_readlinkat, (long)AT_FDCWD, (long)link, (long)dir, (long)(sizeof(dir) - 1), 0L, 0L);
+        if (n <= 0 || dir[0] != '/') return path;
+        dir[n] = '\0';
+    }
+    size_t pre = rootfs_prefix_len(dir);
+    if (pre == 0) return path;
+    const char *vdir = dir + pre;
+    int depth = 0;
+    for (const char *c = vdir; *c; ) {
+        while (*c == '/') c++;
+        if (!*c) break;
+        depth++;
+        while (*c && *c != '/') c++;
+    }
+    // Above the directories under the rootfs's "/" the kernel and the program part ways; below it
+    // they reach the same directory.
+    if (climb < depth) return path;
+    char joined[PATH_MAX];
+    size_t used = cortex_append(joined, sizeof(joined), 0, "/", 1);
+    used = cortex_append(joined, sizeof(joined), used, vdir, strlen(vdir));
+    used = cortex_append(joined, sizeof(joined), used, "/", 1);
+    size_t plen = strlen(path);
+    if (used + plen >= sizeof(joined)) return path;
+    cortex_append(joined, sizeof(joined), used, path, plen);
+    normalize_path(joined);
+    const char *r = rewrite_path_in_root(joined, buffer, bufsize);
+    if (r == joined) {
+        size_t jl = strlen(joined);
+        if (jl >= bufsize) return path;
+        memcpy(buffer, joined, jl + 1);
+        return buffer;
+    }
+    return r;
+}
+
 // The tokens of a command line as the kernel keeps it (NUL-separated strings): their number in
 // *count, and in the malloc'ed array *tokens pointers into cmdline. 0 when it is not one.
 static int split_command_line(char *cmdline, size_t len, const char ***tokens, int *count) {
@@ -299,10 +490,19 @@ static void present_process_name(void) {
 
 static const char *rewrite_path(const char *path, char *buffer, size_t bufsize) {
     if (!path) return NULL;
-    // Relative paths must NEVER be rewritten to rootfs root
-    if (path[0] != '/') return path;
+    // A relative path is the kernel's to follow from the working directory, unless it reaches
+    // the rootfs's "/" from there (see rewrite_climbing_relative_path).
+    if (path[0] != '/') return rewrite_climbing_relative_path(AT_FDCWD, path, buffer, bufsize);
     init_cortex_hook();
     return rewrite_path_in_root(path, buffer, bufsize);
+}
+
+// rewrite_path for the path of an *at call: an absolute path is mapped, a relative one only when it
+// reaches the rootfs's "/" from dirfd.
+static const char *rewrite_path_at(int dirfd, const char *path, char *buffer, size_t bufsize) {
+    if (!path) return NULL;
+    if (path[0] == '/') return rewrite_path(path, buffer, bufsize);
+    return rewrite_climbing_relative_path(dirfd, path, buffer, bufsize);
 }
 
 static const char *rewrite_unix_socket_path(const char *sun_path, char *out_buf, size_t out_size) {
@@ -342,10 +542,14 @@ static const char *rewrite_unix_socket_path(const char *sun_path, char *out_buf,
     return out_buf;
 }
 
-static void unlink_mapped_unix_socket(const char *target) {
-    if (!target) return;
+// Removes the short socket that a bind() to `target` made in its place (a path too long for
+// sun_path, as rewrite_unix_socket_path() decides it: 108 bytes or more). Returns 1 when one was
+// removed: the caller's unlink() of the long name then succeeds, though no file of that name is there
+// (it failed with ENOENT, and servers that remove their old socket at start gave up).
+static int unlink_mapped_unix_socket(const char *target) {
+    if (!target) return 0;
     size_t t_len = strlen(target);
-    if (t_len >= 107) {
+    if (t_len >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
         unsigned long long hash = 14695981039346656037ULL;
         for (const char *p = target; *p; p++) {
             hash ^= (unsigned char)(*p);
@@ -360,6 +564,11 @@ static void unlink_mapped_unix_socket(const char *target) {
         }
         static int (*orig_unlink)(const char *) = NULL;
         if (!orig_unlink) orig_unlink = (int (*)(const char *))dlsym(RTLD_NEXT, "unlink");
-        if (orig_unlink) orig_unlink(short_path);
+        int saved_errno = errno;
+        int removed = orig_unlink && orig_unlink(short_path) == 0;
+        errno = saved_errno;
+        return removed;
     }
+    return 0;
 }
+

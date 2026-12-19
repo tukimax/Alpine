@@ -293,40 +293,6 @@ static int elf_interp_is_musl(int fd, const unsigned char *h, ssize_t n) {
            (strncmp(interp, "/lib/ld-musl", 12) == 0 || strncmp(interp, "/usr/lib/ld-musl", 16) == 0);
 }
 
-// Whether the ELF has a section named ".bun_builtins": bun's compiled executables carry it, and
-// their core makes its own raw system calls for the data files (the hook is never in their way),
-// so the exec gives their environment the real paths (see bun_real_env()).
-static int elf_is_bun(int fd, const unsigned char *h, ssize_t n) {
-    if (n < 64 || h[4] != 2) return 0; // 64-bit ELF only
-    uint64_t shoff = 0;
-    uint16_t shentsize = 0, shnum = 0, shstrndx = 0;
-    memcpy(&shoff, h + 40, 8);
-    memcpy(&shentsize, h + 58, 2);
-    memcpy(&shnum, h + 60, 2);
-    memcpy(&shstrndx, h + 62, 2);
-    if (shentsize < 64 || shnum == 0 || shnum > 4096 || shstrndx >= shnum || shoff > (1ULL << 40)) return 0;
-    unsigned char se[64];
-    if (pread(fd, se, 64, (off_t)(shoff + (uint64_t)shstrndx * shentsize)) != 64) return 0;
-    uint64_t str_off = 0, str_size = 0;
-    memcpy(&str_off, se + 24, 8);
-    memcpy(&str_size, se + 32, 8);
-    if (str_size == 0 || str_size > (1u << 20)) return 0;
-    char *names = (char *)malloc(str_size);
-    if (!names) return 0;
-    int found = 0;
-    if (pread(fd, names, str_size, (off_t)str_off) == (ssize_t)str_size) {
-        // ".bun_builtins" anywhere in the section name table
-        for (size_t i = 0; i + 13 <= str_size; i++) {
-            if (memcmp(names + i, ".bun_builtins", 13) == 0) {
-                found = 1;
-                break;
-            }
-        }
-    }
-    free(names);
-    return found;
-}
-
 // The kernel follows at most four nested "#!" interpreters, then fails with ELOOP.
 #define CORTEX_MAX_SHEBANG_DEPTH 4
 
@@ -339,7 +305,6 @@ struct exec_probe {
     int is_dynamic;     // ELF with PT_INTERP: has to be started through ld.so
     int android_interp; // AArch64 ELF whose PT_INTERP is Android's linker (a Go program for GOOS=android)
     int musl_interp;    // AArch64 ELF whose PT_INTERP is musl's loader (Alpine's dynamic Go programs)
-    int is_bun;         // a bun-compiled executable (its raw system calls need the real paths)
     uint16_t e_machine;
     mode_t mode;        // st_mode, filled in for dynamic ELF files only
     int runpath_is_rpath; // runpath holds a DT_RPATH (searched before LD_LIBRARY_PATH), not a DT_RUNPATH
@@ -877,7 +842,6 @@ static void probe_exec_file(const char *path, struct exec_probe *p) {
     p->is_dynamic = 0;
     p->android_interp = 0;
     p->musl_interp = 0;
-    p->is_bun = 0;
     p->e_machine = 0;
     p->mode = 0;
     p->runpath[0] = '\0';
@@ -898,7 +862,6 @@ static void probe_exec_file(const char *path, struct exec_probe *p) {
         p->is_dynamic = dynamic;
         if (dynamic && p->e_machine == 183 /* EM_AARCH64 */) p->android_interp = elf_interp_is_android(fd, h, n);
         if (dynamic && !p->android_interp && p->e_machine == 183 /* EM_AARCH64 */) p->musl_interp = elf_interp_is_musl(fd, h, n);
-        if (dynamic && !p->android_interp && p->e_machine == 183 /* EM_AARCH64 */) p->is_bun = elf_is_bun(fd, h, n);
         if (dynamic && !p->android_interp) p->runpath_is_rpath = elf_read_runpath(fd, h, n, p->runpath, sizeof(p->runpath)) == 2;
         struct stat st;
         if (dynamic && probe_fstat(fd, &st) == 0) p->mode = st.st_mode;
@@ -920,14 +883,19 @@ static int is_ld_linux(const char *path) {
 static void parse_shebang(char *hdr, char **interp, char **interp_arg) {
     char *newline = strchr(hdr, '\n');
     if (newline) *newline = '\0';
+    // Spaces and tabs at the end of the line are not part of the argument, as the kernel takes
+    // them; nor is the CR of a script saved with Windows line ends ("/bin/sh\r" was looked for)
+    size_t len = strlen(hdr);
+    while (len > 2 && (hdr[len - 1] == ' ' || hdr[len - 1] == '\t' || hdr[len - 1] == '\r')) hdr[--len] = '\0';
     char *p = hdr + 2;
     while (*p == ' ' || *p == '\t') p++;
-    char *arg = p;
-    while (*arg != '\0' && *arg != ' ' && *arg != '\t') arg++;
-    if (*arg != '\0') {
+    // the interpreter ends at a space or a tab ("#!/usr/bin/env\tpython3")
+    char *arg = p + strcspn(p, " \t");
+    if (*arg) {
         *arg = '\0';
         arg++;
         while (*arg == ' ' || *arg == '\t') arg++;
+        if (!*arg) arg = NULL;
     } else {
         arg = NULL;
     }

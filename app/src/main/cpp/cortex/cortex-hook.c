@@ -42,6 +42,7 @@
 #include <time.h>
 #include <sys/xattr.h>
 #include <fnmatch.h>
+#include <glob.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/sysmacros.h>
@@ -79,12 +80,6 @@ static void *cortex_next(void *own, const char *name) {
     return dlsym(RTLD_NEXT, name);
 }
 
-// The immediate of the "brk #imm" that bun_syscalls.c puts in place of a bun binary's raw
-// path-carrying "svc #0" (the hook's SIGTRAP handler in signals.c answers those traps with the
-// call on a path mapped into the rootfs). None of the brk immediates a bun binary uses (0, 1,
-// 0x8968, 0xc471).
-#define CORTEX_BUN_BRK_IMM 0x3e8u
-
 // The hook is one translation unit split into parts by topic, in this order (later parts use
 // the static functions of earlier ones).
 #include "hook/syscalls.c"
@@ -93,6 +88,7 @@ static void *cortex_next(void *own, const char *name) {
 #include "hook/ids.c"
 #include "hook/signals.c"
 #include "hook/setup.c"
+#include "hook/openat2_walk.c"
 #include "hook/files.c"
 #include "hook/fileops.c"
 #include "hook/identity.c"
@@ -102,8 +98,8 @@ static void *cortex_next(void *own, const char *name) {
 #include "hook/exec_probe.c"
 #include "hook/static_programs.c"
 #include "hook/go_programs.c"
-#include "hook/bun_syscalls.c"
 #include "hook/exec.c"
+#include "hook/bun_syscalls.c"
 #include "hook/net.c"
 #include "hook/sockets.c"
 #include "hook/ifaddrs.c"

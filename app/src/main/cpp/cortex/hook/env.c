@@ -4,6 +4,7 @@
 // The environment of started programs: Android programs get it without the hook, rootfs
 // programs with it.
 
+
 static char **clean_env_for_system(char *const envp[]) {
     int count = 0;
     while (envp && envp[count]) count++;
@@ -97,13 +98,6 @@ static char **prepare_cortex_env(char *const envp[], const char *real_exe) {
         if (envp[i][0] == 'C' && (strncmp(envp[i], "CORTEX_IDS=", 11) == 0 || strncmp(envp[i], "CORTEX_BECOME=", 14) == 0)) {
             continue;
         }
-        // CORTEX_BUN is a property of a bun binary itself, added by bun_real_env() for one: it must
-        // not leak down the process tree, or every program a bun binary ever started (and
-        // everything those start) would keep answering getcwd() and the /proc/self/fd/N readlinks
-        // with guest paths while its raw system calls stay unmapped.
-        if (envp[i][0] == 'C' && strncmp(envp[i], "CORTEX_BUN=", 11) == 0) {
-            continue;
-        }
         new_env[dst++] = envp[i];
     }
 
@@ -177,16 +171,25 @@ static char **prepare_cortex_env(char *const envp[], const char *real_exe) {
     return new_env;
 }
 
+// Frees the block and the strings in it that are not the caller's. The caller's strings were copied
+// in their own order (prepare_cortex_env, clean_env_for_system), so the search for each goes on from
+// where the one before it was found and wraps around once: one pass over orig_env in the usual case
+// instead of a whole pass for every variable (about 40 x 40 comparisons after each posix_spawn()).
 static void free_modified_env(char **modified_env, char *const orig_env[]) {
     if (!modified_env) return;
+    int orig_count = 0;
+    while (orig_env && orig_env[orig_count] != NULL) orig_count++;
+    int next = 0;
     for (int i = 0; modified_env[i] != NULL; i++) {
         int is_orig = 0;
-        if (orig_env) {
-            for (int j = 0; orig_env[j] != NULL; j++) {
-                if (modified_env[i] == orig_env[j]) {
-                    is_orig = 1;
-                    break;
-                }
+        for (int k = 0; k < orig_count; k++) {
+            int j = next + k;
+            if (j >= orig_count) j -= orig_count;
+            if (modified_env[i] == orig_env[j]) {
+                is_orig = 1;
+                next = j + 1;
+                if (next >= orig_count) next = 0;
+                break;
             }
         }
         if (!is_orig) {
@@ -195,3 +198,4 @@ static void free_modified_env(char **modified_env, char *const orig_env[]) {
     }
     free(modified_env);
 }
+

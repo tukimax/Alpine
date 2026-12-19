@@ -152,9 +152,9 @@ static int is_host_path(const char *path) {
     }
 }
 
-// An absolute Ubuntu path mapped into the rootfs: `path` itself when it needs no change, else buf
-// (hook/paths.c rewrite_path_in_root). A result that would not fit is the path unchanged: the
-// kernel then answers as it would for a path that long.
+// An absolute guest path mapped into the rootfs: `path` itself when it needs no change, else buf
+// (hook/paths.c rewrite_path_in_root). A result that would not fit is 0, for ENAMETOOLONG: it was the
+// path unchanged, and the call then reached Android's own file of that name (/etc/..., /usr/...).
 static const char *rw_path(const struct gosys_hdr *h, const char *path, char *buf, u64 cap) {
     if (path[0] != '/' || h->root_len == 0) return path;
     while (path[0] == '/' && path[1] == '/') path++;
@@ -169,6 +169,7 @@ static const char *rw_path(const struct gosys_hdr *h, const char *path, char *bu
     u64 rl = h->root_len;
     const char *root = hstr(h, h->root_off);
     if (path[1] == '\0') {
+        if (rl + 1 > cap) return 0;
         mcopy(buf, root, rl);
         buf[rl] = '\0';
         return buf;
@@ -177,14 +178,14 @@ static const char *rw_path(const struct gosys_hdr *h, const char *path, char *bu
     u64 al = path[1] == 'd' ? alias_len(h, path, ~(u64)0) : 0;
     if (al) { // the rootfs, spelled the other way: the hook's spelling, so that execve() finds it in the rootfs
         u64 rest = slen(path + al);
-        if (rl + rest + 1 > cap) return path;
+        if (rl + rest + 1 > cap) return 0;
         mcopy(buf, root, rl);
         mcopy(buf + rl, path + al, rest + 1);
         return buf;
     }
     if (pre(path, "/dev/shm", 8)) {
         u64 rest = slen(path + 8);
-        if (rl + 8 + rest + 1 > cap) return path;
+        if (rl + 8 + rest + 1 > cap) return 0;
         mcopy(buf, root, rl);
         mcopy(buf + rl, "/tmp/shm", 8);
         mcopy(buf + rl + 8, path + 8, rest + 1);
@@ -192,7 +193,7 @@ static const char *rw_path(const struct gosys_hdr *h, const char *path, char *bu
     }
     if (is_host_path(path)) return path;
     u64 pl = slen(path);
-    if (rl + pl + 1 > cap) return path;
+    if (rl + pl + 1 > cap) return 0;
     mcopy(buf, root, rl);
     mcopy(buf + rl, path, pl + 1);
     return buf;
@@ -405,6 +406,7 @@ static i64 with_sockaddr(const struct gosys_hdr *h, u32 *held, i64 nr, i64 a0, i
     mcopy(orig, (const char *)sa + 2, max);
     orig[max] = '\0';
     const char *rw = rw_path(h, orig, slot + SLOT_PATH_B, SLOT_PATH_CAP);
+    if (!rw) return -36; // -ENAMETOOLONG
     u64 rl = slen(rw);
     char *out = slot + SLOT_ARGV;
     out[0] = 1;
@@ -476,48 +478,80 @@ static i64 exec_host(const struct gosys_hdr *h, char *slot, const char *p, i64 a
 // Cortex is started (Ubuntu's dynamic programs through ld.so, scripts through their interpreter,
 // static programs patched first), with the argv[0] the caller chose. Without bash it is env,
 // which cannot set argv[0]. The path is passed as the caller wrote it.
+static int is_proc_self_exe(const char *p); // below (the readlink() of it)
+
 static i64 with_execve(const struct gosys_hdr *h, u32 *held, i64 a0, i64 a1, i64 a2) {
     const char *path = (const char *)a0;
+    // execve("/proc/self/exe") starts this program again, as the kernel would: the link names the
+    // exec runner here, and the shell this code starts the program through has its own (/bin/bash).
+    // The program's own path is in the header (go_make_header(): what its readlink() answers)
+    if (h->exe_len != 0 && is_proc_self_exe(path)) path = hstr(h, h->exe_off);
     char *const *argv = (char *const *)a1;
     char *const *envp = (char *const *)a2;
     if (!path || path[0] == '\0') return sc(NR_EXECVE, a0, a1, a2, 0, 0, 0);
 
     char *slot = take_slot(h, held);
     const char *p = path[0] == '/' ? rw_path(h, path, slot + SLOT_PATH_A, SLOT_PATH_CAP) : path;
+    if (!p) return -36; // -ENAMETOOLONG
     int wrap = h->ldso_len != 0 && h->runner_len != 0 && (path[0] != '/' || in_root(h, p));
     if (!wrap) {
         if (path[0] == '/' && !in_root(h, p)) return exec_host(h, slot, p, a1, envp);
         return sc(NR_EXECVE, (i64)p, a1, a2, 0, 0, 0);
     }
 
-    // A program that is not there is reported to the caller, as execve() does
+    // A program that is not there, or that is no program (no exec bit, a directory), is reported to
+    // the caller as execve() does it: ld.so ran a file without its exec bit, and the call "worked"
     i64 r = sc(NR_FACCESSAT, AT_FDCWD, (i64)p, 0, 0, 0, 0);
     if (r < 0) return r;
+    // (from the mode bits, as the hook's access() answers it: Android's policy refuses X_OK for every
+    // file of the app's storage, the ones that run through ld.so included)
+    unsigned char *st = (unsigned char *)(slot + SLOT_ENV);
+    if (sc(NR_NEWFSTATAT, AT_FDCWD, (i64)p, (i64)st, 0, 0, 0) == 0) {
+        u32 mode = *(u32 *)(st + 16); // st_mode (aarch64 struct stat)
+        if ((mode & 0170000u) != 0100000u /* not S_IFREG */ || (mode & 0111u) == 0) return -13; // -EACCES
+    }
 
     u32 argc = 0;
     while (argv && argv[argc]) argc++;
     if (argc + 12 > ARGV_CAP) return sc(NR_EXECVE, (i64)p, a1, a2, 0, 0, 0);
 
-    // CORTEX_ROOT must reach env even when the caller built an environment of its own
+    // CORTEX_ROOT and the exec runner must reach env even when the caller built an environment of
+    // its own: the program is started through the rootfs's shell, which has the hook, and the
+    // programs it starts go through the exec runner, which the hook knows by CORTEX_EXEC_RUNNER
+    // (exec.c). Without it their start fell back to the loader's own, which Android refuses
+    // ("Permission denied").
     char *const *env = envp;
     u32 envc = 0;
-    int has_root = 0;
+    int has_root = 0, has_runner = h->exec_runner_len == 0;
     while (envp && envp[envc]) {
         const char *e = envp[envc];
-        if (e[0] == 'C' && e[1] == 'O' && e[2] == 'R' && e[3] == 'T' && e[4] == 'E' && e[5] == 'X' &&
-            e[6] == '_' && e[7] == 'R' && e[8] == 'O' && e[9] == 'O' && e[10] == 'T' && e[11] == '=')
+        if (e[0] == 'C' && e[1] == 'O' && e[2] == 'R' && e[3] == 'T' && e[4] == 'E' && e[5] == 'X' && e[6] == '_' &&
+            e[7] == 'R' && e[8] == 'O' && e[9] == 'O' && e[10] == 'T' && e[11] == '=')
             has_root = 1;
+        if (e[0] == 'C' && e[1] == 'O' && e[2] == 'R' && e[3] == 'T' && e[4] == 'E' && e[5] == 'X' && e[6] == '_' &&
+            e[7] == 'E' && e[8] == 'X' && e[9] == 'E' && e[10] == 'C' && e[11] == '_' && e[12] == 'R' &&
+            e[13] == 'U' && e[14] == 'N' && e[15] == 'N' && e[16] == 'E' && e[17] == 'R' && e[18] == '=')
+            has_runner = 1;
         envc++;
     }
-    if (!has_root) {
-        if (envc + 2 > ENV_CAP) return sc(NR_EXECVE, (i64)p, a1, a2, 0, 0, 0);
+    if (!has_root || !has_runner) {
+        if (envc + 3 > ENV_CAP) return sc(NR_EXECVE, (i64)p, a1, a2, 0, 0, 0);
         char **ne = (char **)(slot + SLOT_ENV);
         char *kv = slot + SLOT_PATH_B;
-        mcopy(kv, "CORTEX_ROOT=", 12);
-        mcopy(kv + 12, hstr(h, h->root_off), (u64)h->root_len + 1);
+        u32 added = 0;
         for (u32 i = 0; i < envc; i++) ne[i] = envp[i];
-        ne[envc] = kv;
-        ne[envc + 1] = 0;
+        if (!has_root) {
+            mcopy(kv, "CORTEX_ROOT=", 12);
+            mcopy(kv + 12, hstr(h, h->root_off), (u64)h->root_len + 1);
+            ne[envc + added++] = kv;
+            kv += 12 + h->root_len + 1;
+        }
+        if (!has_runner) {
+            mcopy(kv, "CORTEX_EXEC_RUNNER=", 19);
+            mcopy(kv + 19, hstr(h, h->exec_runner_off), (u64)h->exec_runner_len + 1);
+            ne[envc + added++] = kv;
+        }
+        ne[envc + added] = 0;
         env = ne;
     }
 
@@ -543,12 +577,39 @@ static i64 with_execve(const struct gosys_hdr *h, u32 *held, i64 a0, i64 a1, i64
     } else {
         v[n++] = (char *)"--";
     }
-    v[n++] = (char *)path;
+    const char *run = path;
+    int has_slash = 0;
+    for (const char *q = path; *q; q++)
+        if (*q == '/') has_slash = 1;
+    if (!has_slash) {
+        u64 pl = slen(path);
+        if (pl + 3 > SLOT_PATH_CAP) return -36; // -ENAMETOOLONG
+        char *dot = slot + SLOT_PATH_A; // free: a relative path is not mapped
+        dot[0] = '.';
+        dot[1] = '/';
+        mcopy(dot + 2, path, pl + 1);
+        run = dot;
+    }
+    v[n++] = (char *)run;
     for (u32 i = 1; i < argc; i++) v[n++] = argv[i];
     v[n] = 0;
     i64 er = sc(NR_EXECVE, (i64)ldso, (i64)v, (i64)env, 0, 0, 0);
-    if (er == -13 /* -EACCES */ && h->exec_runner_len != 0)
-        return sc(NR_EXECVE, (i64)hstr(h, h->exec_runner_off), (i64)v, (i64)env, 0, 0, 0);
+    if (er != -13 /* -EACCES */) return er;
+    // Android refuses the files of the app's storage: through the runner, the one the environment
+    // names first (the app's library directory is another one after every update of the app, and a
+    // program patched before still has the old one written in it: #102), else the one this code was given
+    for (u32 i = 0; i < envc; i++) {
+        const char *e = envp[i];
+        static const char key[] = "CORTEX_EXEC_RUNNER=";
+        u32 k = 0;
+        while (k < sizeof(key) - 1 && e[k] == key[k]) k++;
+        if (k == sizeof(key) - 1 && e[k] == '/') {
+            i64 r2 = sc(NR_EXECVE, (i64)(e + k), (i64)v, (i64)env, 0, 0, 0);
+            if (r2 != -2 /* -ENOENT */ && r2 != -13) return r2;
+            break;
+        }
+    }
+    if (h->exec_runner_len != 0) return sc(NR_EXECVE, (i64)hstr(h, h->exec_runner_off), (i64)v, (i64)env, 0, 0, 0);
     return er;
 }
 
@@ -594,7 +655,9 @@ static i64 with_paths(const struct gosys_hdr *h, u32 *held, i64 nr, i64 *a, int 
         if (!p || p[0] != '/') continue;
         if (!slot) slot = take_slot(h, held);
         if (nr == NR_READLINKAT && k == 0 && pre(p, "/proc", 5)) proc_link = 1;
-        a[i] = (i64)rw_path(h, p, slot + (k ? SLOT_PATH_B : SLOT_PATH_A), SLOT_PATH_CAP);
+        const char *mapped = rw_path(h, p, slot + (k ? SLOT_PATH_B : SLOT_PATH_A), SLOT_PATH_CAP);
+        if (!mapped) return -36; // -ENAMETOOLONG
+        a[i] = (i64)mapped;
     }
     i64 r = sc(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
     if (r < 0 && (r == -13 || r == -1 || r == -2) && is_proc_version(orig_p)) {
@@ -610,6 +673,23 @@ static i64 with_paths(const struct gosys_hdr *h, u32 *held, i64 nr, i64 *a, int 
             *(i64 *)(st + 48) = 64;       // st_size
             *(u32 *)(st + 56) = 4096u;    // st_blksize
             return 0;
+        }
+    }
+    if (proc_link && r > 0 && r == a[3]) {
+        // The buffer is full: the target, with the rootfs path in front (48 characters and more
+        // here), may have been cut off, and cut shorter still once that is taken away it told the
+        // caller it had all of it (Go's os.Readlink stops at a result shorter than its buffer, and
+        // found no GOROOT under a long path). Read again into one large enough, then give the
+        // caller what fits.
+        char *big = slot + SLOT_ARGV;
+        const i64 big_cap = SLOT_ENV - SLOT_ARGV;
+        i64 r2 = sc(nr, a[0], a[1], (i64)big, big_cap, 0, 0);
+        if (r2 > 0 && r2 < big_cap) {
+            r2 = unmap_prefix(h, big, r2, 0);
+            i64 m = r2 < a[3] ? r2 : a[3];
+            char *out = (char *)a[2];
+            for (i64 i = 0; i < m; i++) out[i] = big[i];
+            return m;
         }
     }
     if (proc_link && r > 0) r = unmap_prefix(h, (char *)a[2], r, 0);
@@ -680,8 +760,16 @@ static i64 handle(i64 *save, int skip, const struct gosys_hdr *h, u32 *held, i64
     case NR_SYMLINKAT: // the target is data, only the link is a path
         return with_paths(h, held, nr, a, 2, -1);
     case NR_GETCWD: {
-        i64 r = sc(nr, a0, a1, 0, 0, 0, 0);
-        return r > 0 ? unmap_prefix(h, (char *)a0, r, 1) : r;
+        // Into a buffer of its own first: the kernel measures the path it knows, with the rootfs's
+        // own path in front of it, against the size the caller gave, and answered ERANGE where the
+        // path the program sees would have fit
+        char *tmp = take_slot(h, held) + SLOT_PATH_A;
+        i64 r = sc(nr, (i64)tmp, SLOT_PATH_CAP, 0, 0, 0, 0);
+        if (r <= 0) return r;
+        r = unmap_prefix(h, tmp, r, 1); // with its NUL, as the kernel counts it
+        if (r > a[1]) return -34;       // -ERANGE
+        mcopy((char *)a[0], tmp, (u64)r);
+        return r;
     }
     case NR_BIND: case NR_CONNECT:
         return with_sockaddr(h, held, nr, a0, a1, a2);

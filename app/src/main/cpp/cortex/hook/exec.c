@@ -42,37 +42,6 @@ static char **ensure_hook_in_envp(char *const envp[], const char *real_exe) {
     return prepare_cortex_env(envp, real_exe);
 }
 
-// A bun binary makes its own raw system calls for the data files (its open() of the log is raw,
-// as strace shows): the paths it builds from HOME and the XDG directories must be the real ones,
-// or Android's kernel answers ENOENT. Point them into the rootfs; the hook's own rewrites of the
-// same values are then a no-op, and the libc calls bun does make still map them as before.
-static void bun_real_env(char **new_env) {
-    for (int i = 0; new_env && new_env[i]; i++) {
-        const char *e = new_env[i];
-        const char *val = NULL;
-        if (strncmp(e, "HOME=", 5) == 0) val = e + 5;
-        else if (strncmp(e, "XDG_DATA_HOME=", 14) == 0) val = e + 14;
-        else if (strncmp(e, "XDG_CONFIG_HOME=", 16) == 0) val = e + 16;
-        else if (strncmp(e, "XDG_CACHE_HOME=", 15) == 0) val = e + 15;
-        else if (strncmp(e, "XDG_STATE_HOME=", 15) == 0) val = e + 15;
-        else if (strncmp(e, "TMPDIR=", 7) == 0) val = e + 7;
-        if (!val || val[0] != '/' || get_rootfs_subpath(val)) continue;
-        size_t pre = (size_t)(val - e);
-        size_t vlen = strlen(val);
-        char *str = (char *)malloc(pre + g_cortex_root_len + vlen + 1);
-        if (!str) continue;
-        memcpy(str, e, pre);
-        memcpy(str + pre, g_cortex_root, g_cortex_root_len);
-        memcpy(str + pre + g_cortex_root_len, val, vlen + 1);
-        new_env[i] = str;
-    }
-    // getcwd() answers the guest path for a bun binary and what it starts (fileops.c); the real
-    // path stays reachable for the raw system calls through the environment above.
-    int n = 0;
-    while (new_env && new_env[n]) n++;
-    if (n > 0) new_env[n] = strdup("CORTEX_BUN=1");
-}
-
 // The file whose header decides how to start `target`: the symlink-resolved ELF (so ld.so and
 // /proc/self/exe see the real program, as with the kernel), else `target` itself (scripts,
 // links to ld.so). `probe` describes the returned file.
@@ -259,6 +228,56 @@ static const char *script_arg_path(const char *caller_path, const char *target, 
     return script_arg_path_for(caller_path, target, is_host_interpreter(rewritten_interp), target_is_symlink(target));
 }
 
+// The rootfs's own sudo and su (packages sudo and util-linux; BusyBox's applets in a small one)
+// cannot work in an app: they need setuid root, and Android starts every app with "no new
+// privileges". A wrapper put in /usr/local/bin (as upstream Cortex's scripts are) comes first in
+// the PATH a session starts with, but a PATH that puts /bin or /usr/bin first (a line some installer
+// added to ~/.bashrc) found the rootfs's own instead: "sudo: The 'no new privileges' flag is set"
+// (#96). Whatever the PATH, starting one of those two programs starts the wrapper's. `path` is
+// absolute (the rootfs's or Android's spelling); the wrapper's guest path is returned, or NULL to
+// start `path` itself (the usual case here, where there is no wrapper). Only an ELF file is
+// replaced: a script put there on purpose is left alone.
+static const char *privileged_wrapper(const char *path, char *buf, size_t bufsz) {
+    if (!path || g_cortex_root_len == 0) return NULL;
+    size_t pre = rootfs_prefix_len(path);
+    // "//bin/sudo" and "/usr//bin/./sudo" name it too
+    char norm[PATH_MAX];
+    size_t k = 0;
+    for (const char *c = path + pre; *c && k < sizeof(norm) - 1; c++) {
+        if (*c == '/' && c[1] == '/') continue;
+        if (*c == '/' && c[1] == '.' && (c[2] == '/' || c[2] == '\0')) { c++; continue; }
+        norm[k++] = *c;
+    }
+    norm[k] = '\0';
+    const char *u = norm;
+    if (u[0] != '/') return NULL;
+    const char *base = strrchr(u, '/');
+    if (!base) return NULL;
+    size_t dirlen = (size_t)(base - u);
+    base++;
+    if (strcmp(base, "sudo") != 0 && strcmp(base, "su") != 0) return NULL;
+    if (!((dirlen == 4 && strncmp(u, "/bin", 4) == 0) || (dirlen == 8 && strncmp(u, "/usr/bin", 8) == 0) ||
+          (dirlen == 5 && strncmp(u, "/sbin", 5) == 0) || (dirlen == 9 && strncmp(u, "/usr/sbin", 9) == 0)))
+        return NULL;
+    char real[PATH_MAX];
+    size_t n = cortex_append(real, sizeof(real), 0, g_cortex_root, g_cortex_root_len);
+    n = cortex_append(real, sizeof(real), n, u, strlen(u));
+    if (n == 0 || n >= sizeof(real) - 1) return NULL;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, real, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    unsigned char magic[4] = {0};
+    ssize_t got = syscall(SYS_read, fd, magic, sizeof(magic));
+    syscall(SYS_close, fd);
+    if (got != 4 || memcmp(magic, "\x7f" "ELF", 4) != 0) return NULL;
+    int w = snprintf(buf, bufsz, "/usr/local/bin/%s", base);
+    if (w <= 0 || (size_t)w >= bufsz) return NULL;
+    n = cortex_append(real, sizeof(real), 0, g_cortex_root, g_cortex_root_len);
+    n = cortex_append(real, sizeof(real), n, buf, (size_t)w);
+    if (n == 0 || n >= sizeof(real) - 1) return NULL;
+    if (syscall(SYS_faccessat, AT_FDCWD, real, F_OK) != 0) return NULL;
+    return buf;
+}
+
 static int cortex_execve(const char *filename, char *const argv[], char *const envp[], int depth) {
     orig_execve_f_type orig_execve = real_execve();
     if (!orig_execve) {
@@ -271,11 +290,18 @@ static int cortex_execve(const char *filename, char *const argv[], char *const e
     const char *caller_path = filename;
     char abs_buf[PATH_MAX];
     filename = absolutize_exec_path(filename, abs_buf, sizeof(abs_buf));
+    // execve("/proc/self/exe") starts this program again, as the kernel would: the link names the
+    // exec runner here, and starting that with the caller's argv[0] for a target ends with
+    // "cannot open target ELF". The program's own file is known (setup.c).
+    if (g_real_exe[0] != '\0' && is_proc_self_exe(filename)) filename = caller_path = g_real_exe;
+
+    init_cortex_hook();
+    char wrapper_buf[64];
+    const char *wrapper = privileged_wrapper(filename, wrapper_buf, sizeof(wrapper_buf));
+    if (wrapper) filename = caller_path = wrapper;
 
     char buf[PATH_MAX];
     const char *target = rewrite_path(filename, buf, sizeof(buf));
-
-    init_cortex_hook();
 
     const char *f_base = (filename != NULL) ? strrchr(filename, '/') : NULL;
     f_base = (f_base != NULL) ? f_base + 1 : (filename != NULL ? filename : "");
@@ -313,20 +339,16 @@ static int cortex_execve(const char *filename, char *const argv[], char *const e
         struct exec_probe probe;
         const char *elf_target = select_exec_target(target, resolved_target, sizeof(resolved_target), &probe);
         if (probe.is_elf && !probe.is_dynamic) static_elf = elf_target;
-        // A Go program built for Android asks for Android's linker, and Alpine's own Go programs
-        // ask for musl's: both are started like the dynamic ones, but they make their own system
-        // calls, so they get the code of the static Go programs (#42). Without the gosys patch a
-        // dynamic Go program sees the raw host for every path (its raw syscalls bypass the hook).
-        if (probe.is_dynamic && (probe.android_interp || probe.musl_interp)) prepare_static_program_ex(elf_target, 1);
+        // A Go program built for Android asks for Android's linker (#42), and one built with cgo for
+        // the rootfs's (#101): both are started like the dynamic ones (Alpine's own Go programs ask
+        // for musl's loader), but they make their own system calls, so they get the code of the
+        // static Go programs. Without the gosys patch a dynamic Go program sees the raw host for
+        // every path (its raw syscalls bypass the hook).
+        if (probe.is_dynamic && probe.e_machine == 183 /* EM_AARCH64 */) prepare_static_program_ex(elf_target, 1);
         // A musl dynamic binary's absolute DT_NEEDED entries (Alpine's neovim: lpeg.so) are opened
         // by the loader itself, which the hook cannot interpose: rewrite them to basenames with a
         // symlink in the searched directory, so the loader's search resolves them in the rootfs.
         if (probe.is_dynamic && probe.musl_interp) prepare_dynamic_program(elf_target);
-        // A bun binary's raw path-carrying system calls become traps the hook answers with the
-        // path mapped into the rootfs (bun_syscalls.c).
-#ifdef CORTEX_HAVE_GOSYS
-        if (probe.is_bun) prepare_bun_syscalls(elf_target);
-#endif
 
         // 1. Transparently route dynamically linked ELF binaries through ld.so
         // Note: Statically linked binaries (PT_INTERP absent, e.g. Meta Muse Code) must execute directly!
@@ -336,6 +358,10 @@ static int cortex_execve(const char *filename, char *const argv[], char *const e
             if (find_dynamic_linker_for_machine(g_cortex_root, probe.e_machine, ld_so, sizeof(ld_so)) && strcmp(elf_target, ld_so) != 0) {
                 ensure_exec_bit(elf_target, probe.mode);
 
+                // /proc/self/exe of the new program; put back if the exec fails, as this process
+                // goes on as the program it was
+                char prev_real_exe[sizeof(g_real_exe)];
+                memcpy(prev_real_exe, g_real_exe, sizeof(prev_real_exe));
                 if (!in_exec_rehearsal()) cortex_copy_cstr(g_real_exe, sizeof(g_real_exe), elf_target);
 
                 char hook_buf[PATH_MAX];
@@ -348,13 +374,13 @@ static int cortex_execve(const char *filename, char *const argv[], char *const e
                     return -1;
                 }
                 char **new_env = ensure_hook_in_envp(envp, elf_target);
-                if (probe.is_bun) bun_real_env(new_env);
                 int ret = run_execve(orig_execve, ld_so, new_argv, new_env, 1);
                 if (errno == EACCES && chmod(ld_so, 0755) == 0) {
                     // ld.so without its exec bit (an unusual restore): fix it once and retry
                     ret = run_execve(orig_execve, ld_so, new_argv, new_env, 1);
                 }
                 int saved_errno = errno;
+                if (!in_exec_rehearsal()) memcpy(g_real_exe, prev_real_exe, sizeof(g_real_exe));
                 free(new_argv);
                 free_modified_env(new_env, envp);
                 errno = saved_errno;
@@ -759,52 +785,112 @@ int execle(const char *path, const char *arg0, ...) {
     return ret;
 }
 
-// execvp()/execvpe(): a name without a slash is looked for in the directories of PATH, each in its
-// turn (an empty entry is the working directory, as POSIX has it). A file that is there but may not
-// be started (EACCES) does not end the search: EACCES is the answer when nothing else is found.
-// With PATH unset, musl's default: /usr/local/bin:/bin:/usr/bin. No other directory is searched: a
-// name that is in none is ENOENT, as execvp() answers. (/usr/bin, /bin, /usr/sbin, /sbin and
-// /usr/local/bin used to be searched after PATH, so "PATH=/nonexistent sh -c ..." ran the shell.)
-// `path` is the PATH to search (execvpe() takes it from the environment it was given), or NULL.
-static int exec_in_path(const char *file, char *const argv[], char *const envp[], const char *path) {
-    if (!path) path = getenv("PATH");
-    if (!path) path = "/usr/local/bin:/bin:/usr/bin";
-    int refused = 0;
-    const char *p = path;
-    for (;;) {
-        const char *end = strchr(p, ':');
-        size_t len = end ? (size_t)(end - p) : strlen(p);
-        char candidate[PATH_MAX];
-        candidate[0] = '\0';
-        if (len == 0) {
-            snprintf(candidate, sizeof(candidate), "%s", file);
-        } else if (len + 1 + strlen(file) < sizeof(candidate)) {
-            memcpy(candidate, p, len);
-            candidate[len] = '/';
-            strcpy(candidate + len + 1, file);
-        }
-        if (candidate[0]) {
-            execve(candidate, argv, envp);
-            if (errno == EACCES) refused = EACCES;
-            else if (errno != ENOENT && errno != ENOTDIR) return -1;
-        }
-        if (!end) break;
-        p = end + 1;
-    }
-    execve(file, argv, envp);
-    if (refused) errno = refused;
-    return -1;
+// The PATH lookup of execvp(), execvpe() and posix_spawnp(), as musl does it: an empty entry (a
+// leading, trailing or doubled ':') is the current directory, and a file found that is not an
+// executable one is passed over for the next directory (EACCES is the answer when nothing else is
+// found). With PATH unset, musl's default: /usr/local/bin:/bin:/usr/bin. No other directory is
+// searched: a name that is in none is ENOENT, as execvp() answers. (/usr/bin, /bin, /usr/sbin,
+// /sbin and /usr/local/bin used to be searched after PATH, so "PATH=/nonexistent sh -c ..." ran
+// the shell.) `try` runs a candidate and returns 1 when the search is over (its result is the
+// call's), 0 to go on with errno set.
+typedef int (*cortex_path_try_fn)(const char *candidate, void *ctx);
+
+static int candidate_is_executable(const char *candidate) {
+    struct stat st;
+    if (stat(candidate, &st) != 0) return -1;             // not there: the next directory
+    if (!S_ISREG(st.st_mode) || access(candidate, X_OK) != 0) return 0; // there, but not runnable
+    return 1;
 }
 
-int execvp(const char *file, char *const argv[]) {
-    if (!file || !*file) {
-        errno = ENOENT;
-        return -1;
+static int cortex_search_path(const char *file, const char *path_env, cortex_path_try_fn try_fn, void *ctx) {
+    if (!path_env) path_env = "/usr/local/bin:/bin:/usr/bin";
+    size_t file_len = strlen(file);
+    int got_eacces = 0;
+    static const char *const standard[] = {NULL};
+    const char *p = path_env;
+    int in_path = 1, si = 0;
+    for (;;) {
+        const char *dir;
+        size_t dir_len;
+        if (in_path) {
+            const char *end = strchr(p, ':');
+            if (!end) end = p + strlen(p);
+            dir = p;
+            dir_len = (size_t)(end - p);
+            if (*end == ':') {
+                p = end + 1;
+            } else {
+                in_path = 0; // the last entry
+            }
+        } else {
+            if (!standard[si]) break;
+            dir = standard[si++];
+            dir_len = strlen(dir);
+        }
+        char candidate[PATH_MAX];
+        if (dir_len == 0) {
+            if (file_len + 1 > sizeof(candidate)) continue;
+            memcpy(candidate, file, file_len + 1); // the current directory
+        } else {
+            if (dir_len + 1 + file_len + 1 > sizeof(candidate)) continue;
+            memcpy(candidate, dir, dir_len);
+            candidate[dir_len] = '/';
+            memcpy(candidate + dir_len + 1, file, file_len + 1);
+        }
+        int runnable = candidate_is_executable(candidate);
+        if (runnable < 0) continue;
+        if (runnable == 0) {
+            got_eacces = 1;
+            continue;
+        }
+        if (try_fn(candidate, ctx)) return 1;
+        if (errno == EACCES) got_eacces = 1;
+        else if (errno != ENOENT && errno != ENOTDIR && errno != ESTALE && errno != ENODEV && errno != ETIMEDOUT) return 0;
     }
-    if (strchr(file, '/')) {
-        return execve(file, argv, environ);
+    errno = got_eacces ? EACCES : ENOENT;
+    return 0;
+}
+
+struct cortex_execvp_ctx {
+    char *const *argv;
+    char *const *envp;
+};
+
+// A file the kernel does not know how to run (a script without "#!") is run by /bin/sh, as the C
+// library's execvp() does it (musl's execve() itself): "#!"-less shell scripts in PATH (configure helpers, old tools) failed with
+// ENOEXEC. Returns only when /bin/sh could not be run either.
+static void exec_as_script(const char *path, char *const argv[], char *const envp[]) {
+    int argc = 0;
+    while (argv && argv[argc]) argc++;
+    char **sh_argv = (char **)calloc((size_t)argc + 2, sizeof(char *));
+    if (!sh_argv) {
+        errno = ENOMEM;
+        return;
     }
-    return exec_in_path(file, argv, environ, NULL);
+    sh_argv[0] = (char *)"/bin/sh";
+    sh_argv[1] = (char *)path;
+    for (int i = 1; i < argc; i++) sh_argv[i + 1] = argv[i];
+    execve("/bin/sh", sh_argv, envp);
+    int saved = errno;
+    free(sh_argv);
+    errno = saved;
+}
+
+static int execvp_try(const char *candidate, void *opaque) {
+    struct cortex_execvp_ctx *ctx = (struct cortex_execvp_ctx *)opaque;
+    execve(candidate, ctx->argv, ctx->envp);
+    if (errno != ENOEXEC) return 0;
+    exec_as_script(candidate, ctx->argv, ctx->envp);
+    return 1; // the shell could not be run: that is the answer, not another directory
+}
+
+static const char *path_of_env(char *const envp[]) {
+    if (envp) {
+        for (char *const *ep = envp; *ep; ep++) {
+            if (strncmp(*ep, "PATH=", 5) == 0) return *ep + 5;
+        }
+    }
+    return getenv("PATH");
 }
 
 int execvpe(const char *file, char *const argv[], char *const envp[]) {
@@ -813,18 +899,17 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
         return -1;
     }
     if (strchr(file, '/')) {
-        return execve(file, argv, envp);
+        execve(file, argv, envp);
+        if (errno == ENOEXEC) exec_as_script(file, argv, envp);
+        return -1;
     }
-    const char *path = NULL;
-    if (envp) {
-        for (char *const *ep = envp; *ep; ep++) {
-            if (strncmp(*ep, "PATH=", 5) == 0) {
-                path = *ep + 5;
-                break;
-            }
-        }
-    }
-    return exec_in_path(file, argv, envp, path);
+    struct cortex_execvp_ctx ctx = {argv, envp};
+    cortex_search_path(file, path_of_env(envp), execvp_try, &ctx);
+    return -1;
+}
+
+int execvp(const char *file, char *const argv[]) {
+    return execvpe(file, argv, environ);
 }
 
 typedef int (*orig_posix_spawn_f_type)(pid_t *, const char *, const posix_spawn_file_actions_t *,
@@ -908,11 +993,16 @@ static int cortex_posix_spawn(pid_t *pid, const char *path,
     const char *caller_path = path;
     char abs_buf[PATH_MAX];
     path = absolutize_exec_path(path, abs_buf, sizeof(abs_buf));
+    // posix_spawn("/proc/self/exe"): the program's own file, as for execve() (cortex_execve())
+    if (g_real_exe[0] != '\0' && is_proc_self_exe(path)) path = caller_path = g_real_exe;
+
+    init_cortex_hook();
+    char wrapper_buf[64];
+    const char *wrapper = privileged_wrapper(path, wrapper_buf, sizeof(wrapper_buf));
+    if (wrapper) path = caller_path = wrapper;
 
     char buf[PATH_MAX];
     const char *target = rewrite_path(path, buf, sizeof(buf));
-
-    init_cortex_hook();
 
     const char *f_base = (path != NULL) ? strrchr(path, '/') : NULL;
     f_base = (f_base != NULL) ? f_base + 1 : (path != NULL ? path : "");
@@ -953,7 +1043,6 @@ static int cortex_posix_spawn(pid_t *pid, const char *path,
         probe.is_dynamic = 0;
         probe.android_interp = 0;
         probe.musl_interp = 0;
-        probe.is_bun = 0;
         probe.e_machine = 0;
         probe.mode = 0;
         probe.runpath[0] = '\0';
@@ -967,15 +1056,11 @@ static int cortex_posix_spawn(pid_t *pid, const char *path,
     // Android programs get Android's environment, as execve() gives them: the hook in
     // LD_PRELOAD crashes them.
     char **new_envp = in_root ? ensure_hook_in_envp(orig_ep, elf_target) : clean_env_for_system(orig_ep);
-    if (in_root && probe.is_bun) bun_real_env(new_envp);
 
     int ret = -1;
     if (has_ld_so && strcmp(elf_target, ld_so) != 0) {
         ensure_exec_bit(elf_target, probe.mode);
-        if (probe.android_interp || probe.musl_interp) prepare_static_program_ex(elf_target, 1); // a Go program for GOOS=android, or Alpine's dynamic Go (#42)
-#ifdef CORTEX_HAVE_GOSYS
-        if (probe.is_bun) prepare_bun_syscalls(elf_target);
-#endif
+        if (probe.e_machine == 183) prepare_static_program_ex(elf_target, 1); // a Go program: for Android (#42), with cgo (#101), on musl
 
         char hook_buf[PATH_MAX];
         const char *hook_so = cortex_hook_library(hook_buf, sizeof(hook_buf));
@@ -1007,24 +1092,47 @@ static int cortex_posix_spawn(pid_t *pid, const char *path,
         ret = run_posix_spawn(orig_posix_spawn, pid, exec_path, file_actions, attrp, argv, new_envp, is_static_elf);
     }
 
-    // The error is the caller's (ENOENT, EACCES, ...): a spawn that does not start the program has
-    // failed. It used to fall back to fork() and execve() here, without the file actions, and to
-    // answer 0 with a child of its own — which left with 127, so a program that is not there could
-    // not be told from one that exits 127. The fallback is for a C library without posix_spawn().
-    if (ret == ENOSYS && !real_posix_spawn()) {
+    // posix_spawn()'s own errors are the caller's (ENOENT, EACCES, ENOEXEC...): they are returned. Only
+    // a C library that cannot spawn here at all (ENOSYS) is helped with fork() and execve(), and only
+    // without file actions and attributes, which that cannot apply; the child's exec error comes back
+    // through a pipe. Before, every failure became a child that exited with 127 and a success: the
+    // redirections were lost, and Python's subprocess raised nothing for a program that did not exist.
+    if (ret == ENOSYS && !file_actions && !attrp) {
+        int errpipe[2];
+        if (pipe2(errpipe, O_CLOEXEC) != 0) {
+            free_modified_env(new_envp, orig_ep);
+            return ret;
+        }
         pid_t child = fork();
         if (child < 0) {
             int e = errno;
+            close(errpipe[0]);
+            close(errpipe[1]);
             free_modified_env(new_envp, orig_ep);
             return e;
         } else if (child == 0) {
+            close(errpipe[0]);
             execve(target, argv, new_envp);
+            int e = errno;
+            ssize_t w = write(errpipe[1], &e, sizeof(e));
+            (void)w;
             _exit(127);
-        } else {
-            if (pid) *pid = child;
-            free_modified_env(new_envp, orig_ep);
-            return 0;
         }
+        close(errpipe[1]);
+        int child_err = 0;
+        ssize_t r;
+        do {
+            r = read(errpipe[0], &child_err, sizeof(child_err));
+        } while (r < 0 && errno == EINTR);
+        close(errpipe[0]);
+        free_modified_env(new_envp, orig_ep);
+        if (r == (ssize_t)sizeof(child_err)) {
+            int st;
+            while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+            return child_err ? child_err : ENOEXEC;
+        }
+        if (pid) *pid = child;
+        return 0;
     }
     free_modified_env(new_envp, orig_ep);
     return ret;
@@ -1038,6 +1146,23 @@ int posix_spawn(pid_t *pid, const char *path,
     return cortex_posix_spawn(pid, path, file_actions, spawn_attr_for_android(attrp, &sanitized), argv, envp, 0);
 }
 
+struct cortex_spawnp_ctx {
+    pid_t *pid;
+    const posix_spawn_file_actions_t *file_actions;
+    const posix_spawnattr_t *attrp;
+    char *const *argv;
+    char *const *envp;
+    int ret;
+};
+
+static int spawnp_try(const char *candidate, void *opaque) {
+    struct cortex_spawnp_ctx *ctx = (struct cortex_spawnp_ctx *)opaque;
+    ctx->ret = posix_spawn(ctx->pid, candidate, ctx->file_actions, ctx->attrp, ctx->argv, ctx->envp);
+    if (ctx->ret == 0) return 1;
+    errno = ctx->ret;
+    return 0;
+}
+
 int posix_spawnp(pid_t *pid, const char *file,
                  const posix_spawn_file_actions_t *file_actions,
                  const posix_spawnattr_t *attrp,
@@ -1048,40 +1173,13 @@ int posix_spawnp(pid_t *pid, const char *file,
     if (strchr(file, '/')) {
         return posix_spawn(pid, file, file_actions, attrp, argv, envp);
     }
-    const char *path_env = NULL;
-    if (envp) {
-        for (char *const *ep = envp; *ep; ep++) {
-            if (strncmp(*ep, "PATH=", 5) == 0) {
-                path_env = *ep + 5;
-                break;
-            }
-        }
-    }
-    if (!path_env) path_env = getenv("PATH");
-    if (!path_env) path_env = "/usr/bin:/bin";
-    char path_copy[4096];
-    strncpy(path_copy, path_env, sizeof(path_copy) - 1);
-    path_copy[sizeof(path_copy) - 1] = '\0';
-    char *saveptr = NULL;
-    char *token = strtok_r(path_copy, ":", &saveptr);
-    while (token) {
-        char candidate[PATH_MAX];
-        snprintf(candidate, sizeof(candidate), "%s/%s", token, file);
-        if (access(candidate, F_OK) == 0) {
-            return posix_spawn(pid, candidate, file_actions, attrp, argv, envp);
-        }
-        token = strtok_r(NULL, ":", &saveptr);
-    }
-    const char *standard_paths[] = {"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin", NULL};
-    for (int i = 0; standard_paths[i] != NULL; i++) {
-        char candidate[PATH_MAX];
-        snprintf(candidate, sizeof(candidate), "%s/%s", standard_paths[i], file);
-        if (access(candidate, F_OK) == 0) {
-            return posix_spawn(pid, candidate, file_actions, attrp, argv, envp);
-        }
-    }
-    // If not found in PATH or standard paths, return ENOENT without spawning zombie
-    return ENOENT;
+    int saved_errno = errno;
+    struct cortex_spawnp_ctx ctx = {pid, file_actions, attrp, argv, envp, 0};
+    int found = cortex_search_path(file, path_of_env(envp), spawnp_try, &ctx);
+    int ret = found ? ctx.ret : errno;
+    errno = saved_errno;
+    // Nothing found: ENOENT without starting a child that could only fail
+    return ret;
 }
 
 // ---- system(), popen() and pclose() ---------------------------------------------------------

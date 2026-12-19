@@ -3,6 +3,7 @@
 //
 // Fake root: user and group ids, the shadow lock, and passwd/group lookups from the rootfs.
 
+
 // The ids the programs see (ids.c): root's, unless the process changed them (su, runuser, a server
 // that drops to its user) or was started by one that had
 uid_t getuid(void) { return ids_now()->r; }
@@ -145,6 +146,7 @@ int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups) {
     return n;
 }
 
+
 static uid_t real_uid(void) {
     static uid_t (*orig_getuid)(void) = NULL;
     if (!orig_getuid) orig_getuid = (uid_t (*)(void))dlsym(RTLD_NEXT, "getuid");
@@ -155,6 +157,34 @@ static gid_t real_gid(void) {
     static gid_t (*orig_getgid)(void) = NULL;
     if (!orig_getgid) orig_getgid = (gid_t (*)(void))dlsym(RTLD_NEXT, "getgid");
     return orig_getgid ? orig_getgid() : 0;
+}
+
+
+// A file's whole text, NUL-terminated, in memory the caller frees (up to 16 MiB); NULL on failure
+static char *read_whole_fd(int fd, size_t *len_out) {
+    size_t cap = 16384, len = 0;
+    char *buf = (char *)malloc(cap + 1);
+    if (!buf) return NULL;
+    for (;;) {
+        if (len == cap) {
+            if (cap >= ((size_t)16 << 20)) break;
+            char *bigger = (char *)realloc(buf, cap * 2 + 1);
+            if (!bigger) break;
+            buf = bigger;
+            cap *= 2;
+        }
+        ssize_t r = read(fd, buf + len, cap - len);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            free(buf);
+            return NULL;
+        }
+        if (r == 0) break;
+        len += (size_t)r;
+    }
+    buf[len] = '\0';
+    *len_out = len;
+    return buf;
 }
 
 // Hook lckpwdf and ulckpwdf (shadow password database locking)
@@ -177,11 +207,33 @@ int lckpwdf(void) {
     if (orig_open && target) {
         g_pwd_lock_fd = orig_open(target, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
         if (g_pwd_lock_fd >= 0) {
+            // The lock is waited for, up to 15 seconds as glibc waits: it was asked for once and
+            // taken as held either way, so two useradd at once both wrote /etc/passwd and one of
+            // the users was lost
             struct flock fl;
             memset(&fl, 0, sizeof(fl));
             fl.l_type = F_WRLCK;
             fl.l_whence = SEEK_SET;
-            fcntl(g_pwd_lock_fd, F_SETLK, &fl);
+            int locked = 0;
+            for (int tries = 0; tries < 150; tries++) {
+                if (fcntl(g_pwd_lock_fd, F_SETLK, &fl) == 0) {
+                    locked = 1;
+                    break;
+                }
+                if (errno != EACCES && errno != EAGAIN && errno != EINTR) {
+                    locked = -1; // a file system without locks: held in memory, as before
+                    break;
+                }
+                struct timespec ts = {0, 100 * 1000 * 1000};
+                nanosleep(&ts, NULL);
+            }
+            if (locked == 0) {
+                close(g_pwd_lock_fd);
+                g_pwd_lock_fd = -1;
+                pthread_mutex_unlock(&g_pwd_lock_mutex);
+                errno = EAGAIN;
+                return -1;
+            }
         }
     }
     if (g_pwd_lock_fd < 0) {
@@ -222,11 +274,13 @@ static int cortex_lookup_group(const char *search_name, gid_t search_gid, int by
     if (!orig_open) orig_open = (int (*)(const char *, int, ...))cortex_next((void *)open, "open");
     int fd = (orig_open && grp_path) ? orig_open(grp_path, O_RDONLY | O_CLOEXEC) : -1;
     if (fd >= 0) {
-        char file_buf[8192];
-        ssize_t n = read(fd, file_buf, sizeof(file_buf) - 1);
+        // the whole file (it was its first 8 KiB: with many packages' users and groups, the later
+        // ones were not found)
+        size_t file_len = 0;
+        char *file_buf = read_whole_fd(fd, &file_len);
         close(fd);
+        ssize_t n = file_buf ? (ssize_t)file_len : -1;
         if (n > 0) {
-            file_buf[n] = '\0';
             char *line = file_buf;
             while (*line && !found) {
                 char *next_line = strchr(line, '\n');
@@ -271,6 +325,7 @@ static int cortex_lookup_group(const char *search_name, gid_t search_gid, int by
                 line = next_line + 1;
             }
         }
+        free(file_buf);
     }
 
     // 2. Fallbacks for well-known groups if absent from file
@@ -417,11 +472,13 @@ static int cortex_lookup_passwd(const char *search_name, uid_t search_uid, int b
     if (!orig_open) orig_open = (int (*)(const char *, int, ...))cortex_next((void *)open, "open");
     int fd = (orig_open && pwd_path) ? orig_open(pwd_path, O_RDONLY | O_CLOEXEC) : -1;
     if (fd >= 0) {
-        char file_buf[8192];
-        ssize_t n = read(fd, file_buf, sizeof(file_buf) - 1);
+        // the whole file (it was its first 8 KiB: with many packages' users and groups, the later
+        // ones were not found)
+        size_t file_len = 0;
+        char *file_buf = read_whole_fd(fd, &file_len);
         close(fd);
+        ssize_t n = file_buf ? (ssize_t)file_len : -1;
         if (n > 0) {
-            file_buf[n] = '\0';
             char *line = file_buf;
             while (*line && !found) {
                 char *next_line = strchr(line, '\n');
@@ -478,6 +535,7 @@ static int cortex_lookup_passwd(const char *search_name, uid_t search_uid, int b
                 line = next_line + 1;
             }
         }
+        free(file_buf);
     }
 
     // 2. Fallbacks for well-known users if absent from file
@@ -758,6 +816,9 @@ int getgrnam_r(const char *name, struct group *grp, char *buf, size_t buflen, st
     return (err == ERANGE) ? ERANGE : 0;
 }
 
+// sshd's privilege-separated user is root's ids: Cortex cannot drop privileges (setuid() and
+// setgid() only pretend to), and sshd's unprivileged part checks after dropping them that it cannot
+// take them back, which ended it ("permanently_set_uid: was able to restore old [e]gid"). Like apt's
 // Whether this program is sshd, or sshd-auth (which it starts): the programs that ask for the
 // privilege separation user.
 static int this_program_is_sshd(void) {

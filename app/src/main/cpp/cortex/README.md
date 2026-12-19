@@ -1,10 +1,9 @@
 # Cortex hook, musl/Alpine port (beta)
 
 Vendored from [ssfuisu/cortex](https://github.com/ssfuisu/cortex) at
-`v1.29.1` (`8f0c2c9408738c95c31bb5fcf73a4d419f15b054`), Apache-2.0, with
-`hook/posix_shm.c` and parts of `hook/paths.c`, `hook/files.c` and `hook/net.c`
-from `v1.29.4` (`ef070fc63b17a51c4419568af5e2350e3efe4d52`).
-See `LICENSE` in this directory for the upstream license.
+`v1.30.7` (`47190a58589dd6b774296a819ad738d71b2add84`), Apache-2.0. (The copy
+before was `v1.29.1`, `8f0c2c9408738c95c31bb5fcf73a4d419f15b054`, with parts of
+`v1.29.4`.) See `LICENSE` in this directory for the upstream license.
 
 The upstream library targets Ubuntu/glibc. This copy is built against musl and
 has small portability changes:
@@ -26,12 +25,16 @@ has small portability changes:
   Android's `/etc/hosts` names `::1` `ip6-localhost` only, so the IPv6 answers
   and every other spelling of the name used to come from whatever a public
   DNS server answered.
+- The library is linked with `-Bsymbolic-functions`, as upstream's is since
+  `v1.29.4.1`: its calls to its own functions go straight to them, never to a
+  function of the same name in the program.
 
-The parts of upstream that only serve a Debian/Ubuntu rootfs are not kept:
+The parts of upstream that only serve a Debian/Ubuntu rootfs, a glibc rootfs or
+the desktop are not kept:
 
 - the environment defaults of its package tools (`DPKG_DEB_THREADS_MAX`,
   `DEBIAN_FRONTEND`, `DEBCONF_*`, `XZ_OPT`, `XZ_DEFAULTS`) and the glibc-only
-  `GLIBC_TUNABLES` and `LOCPATH`;
+  `GLIBC_TUNABLES`, `LOCPATH` and `GCONV_PATH`;
 - the stubs for Debian's package-maintenance helpers (`policy-rc.d`,
   `start-stop-daemon`, `ldconfig`/`ldconfig.real`, and the `mountpoint` special
   case: Alpine's own `ldconfig` is a no-op script already). The `systemd-*`,
@@ -47,12 +50,101 @@ The parts of upstream that only serve a Debian/Ubuntu rootfs are not kept:
   rooted device's `su`. The app is for unrooted ones, so the rule is the one
   list of Android's top-level names: `is_android_host_path()` here,
   `is_host_path()` in gosys, and `HOST_DIRS` in the app, which
-  `tools/build-cortex-musl.sh` checks against each other before every build.
+  `tools/build-cortex-musl.sh` checks against each other before every build;
+- `hook/termios.c` (`v1.29.2`): glibc 2.42 and newer ask the kernel for
+  `TCGETS2`, which Android's SELinux refuses on a pty; musl asks `TCGETS`;
+- the built-in table of network services (`v1.29.4`): the rootfs has
+  `/etc/services`, which the hook reads for `getservbyname()` and
+  `getaddrinfo()`, as it reads the rootfs's `/etc/hosts` and `/etc/protocols`
+  (the C library reads Android's from inside itself, where the hook's path
+  mapping does not reach);
+- the `lseek64`/`fseeko64` aliases (musl exports neither) and the fallback for
+  a refused `close_range` (musl has no
+  `posix_spawn_file_actions_addclosefrom_np`);
+- the desktop's terminal bridge and its scripts, which this app, being
+  headless, has no use for: `cortex-pty.c` (with the vendored zstd decoder),
+  the `bwrap` stand-in (`v1.29.3`), the `libatomic1` overlay (`v1.30.2`), the
+  `sudo`/`su` and `systemctl` scripts (`v1.30.3`, `v1.30.5`) and the session
+  bus (`v1.30.5`, `v1.30.7`).
 
 Upstream's host-test build of the hook (`CORTEX_HOST_TEST`) is not kept either:
-the hook is exercised in the app.
+the hook is exercised in the app, by `tools/test-cortex-musl.sh`.
 
-Taken from upstream `v1.29.4`:
+## Where this port goes its own way
+
+**The exec runner (`cortex-exec.c`) starts programs the Alpine way.** Upstream's
+command line is kept (`--preload HOOK --library-path DIRS -- NAME -- PROGRAM
+ARG...`, the name the program is started under after `--argv0`), with Alpine's
+names in it: the loader is `lib/ld-musl-aarch64.so.1` (else
+`lib/libc.musl-aarch64.so.1`), the library directories are `lib`, `usr/lib` and
+`usr/local/lib`, and the shell that gives the program its `argv[0]` is bash
+(`exec -a "$0" -- "$@"`), else BusyBox's sh when the rootfs has no bash. A `--`
+ends the loader's options, as everywhere a loader is started here (see "Runtime"
+in `docs/CORTEX-MUSL.md`). The runner a program is started through is the one
+its environment names (`CORTEX_EXEC_RUNNER`, which the hook writes into the
+environment of every program: after an update of the app it is another file
+than the one a program patched before carries, upstream #102), else the one the
+kernel started.
+
+**The runner does not patch the system calls of a static program in memory**
+(upstream `v1.30.7`, #103, #104, #107: the paths, the set*id calls and the stubs
+of static glibc and Rust programs). In this port a static program gets the
+gosys code from the hook at its file before it starts (`hook/go_programs.c`),
+which maps its paths, answers the calls Android kills for and starts programs
+itself; and every dynamic program has the hook loaded, as the hook is built
+against the rootfs's own C library. The runner keeps two things of that work
+(`exec_sites.h`): the `execve()` calls of a static program that had no room for
+the gosys code, which the hook records in an extended attribute of the file and
+the runner routes (`user.cortex.execsites`, upstream #99); and the loading of
+`libc_musl.so` for a program that starts its own loader (the NDK's musl tools,
+relinterp, upstream #90). The system calls such a tool makes itself are not
+routed here.
+
+**Programs that make system calls of their own** (those made with Bun: bun
+itself and the single files `bun build --compile` makes, opencode among them;
+Rust programs that use rustix). This port's first design changed the traps in
+the program's file (`brk #0x3e8`, answered by a SIGTRAP handler, with the
+`CORTEX_BUN` marker in the environment); it is replaced by upstream's
+(`v1.30.6`, `v1.30.7`, `hook/bun_syscalls.c`): in memory only, the `svc #0` of
+the calls that take a path become branches to stubs that map the path, where
+they are is kept in an extended attribute of the file (`user.cortex.rawsvc`), and
+the program then sees the guest paths in `getcwd()`, `/proc/self/cwd` and the
+`/proc/self/fd/N` links. `CORTEX_RAW_PATHS=0` leaves every program as it is.
+A program that the first design had changed (a user's opencode: 328 traps in
+its file) is set right at its next start: the traps that were path calls are
+the stubs' sites again, the others get their `svc #0` back, and the file gets
+all of them back.
+
+**Kept from this port, beyond upstream**: the marker of a patched static
+program names the rootfs and the runner (`static_marker()`, the format the
+installed hook wrote), so a program is prepared again when either changes; and
+the room for the gosys code is taken only where its last 16 KB page ends before
+the next segment (`go_find_cave()`), so that a kernel with 16 KB pages never
+maps the two as one. Upstream, for a cgo binary linked by the system's linker
+(#101), also takes a room that ends before the 64 KB page the next segment lies
+in, when that segment does not start on a 16 KB page of its own; that second
+case is left out here.
+
+**Fixed on the way, by the checks below**:
+
+- gosys: `getcwd()` answers the guest path, and ERANGE is decided on that path,
+  not on the longer one behind it; a program started with an environment of its
+  own (`exec.Command(...).Env`) gets `CORTEX_EXEC_RUNNER` in it too, else the
+  program it starts is refused by the kernel; `execve("/proc/self/exe")` starts
+  the program itself again (it used to start the shell that runs it).
+- `hook/go_programs.c`: the sites of a patch are found by where they branch to,
+  not by the size of the blob of the day; a static Rust or C program whose
+  patch was undone is patched again, not left with none; and a program that an
+  earlier build left with branches into the emptied room of its cave (its
+  `rust_undo()` looked for its thunks with the size of the blob that was
+  current) is repaired at its next start (`rust_repair_lost_sites()`): every
+  branch from the program's own code into that room is a `svc #0` again.
+- the seccomp patch of a static program (`a64_patch_seccomp_syscalls_lim()`)
+  reads a call site only when it lies entirely in the segment.
+- `tools/build-cortex-musl.sh`: a `readelf ... | grep -q` check failed by chance
+  under `pipefail` (SIGPIPE to readelf).
+
+Taken from upstream `v1.29.4` before this update (and in the merged text now):
 
 - `hook/posix_shm.c`: `shm_open()`, `sem_open()` and their kin, as files of the
   rootfs's `tmp/shm`. musl opens `/dev/shm/...` from inside itself, where the
@@ -68,17 +160,56 @@ Taken from upstream `v1.29.4`:
   beyond upstream, for a copy made with `fcntl(F_DUPFD...)` in
   `hook/memfd_locks.c`: Python's `os.dup()` makes copies that way).
 
-Not taken from `v1.29.4`: the built-in table of network services (the rootfs
-has `/etc/services`), the `lseek64`/`fseeko64` aliases (musl exports neither),
-the fallback for a refused `close_range` (musl has no
-`posix_spawn_file_actions_addclosefrom_np`), and the start-up for programs that
-load their own loader (the NDK's host tools only).
+## What came with the update (upstream `v1.29.2` to `v1.30.7`, engine side)
+
+The tree is upstream's text now, with the changes of all the releases in
+between; some of them this port had made on its own before (`getifaddrs()`,
+`openat2()`, both spellings of the app's storage, the made `/proc` files). What
+the copy before did not do, as the checks of `tools/tests` show (34 of them
+failed with the installed engine and pass now):
+
+- programs that make system calls of their own see the guest paths (`v1.30.6`,
+  #100), and a static program without room for the gosys code starts others
+  through the runner (`v1.30.5`, #99): both told above;
+- `/..` is `/` (`v1.30.3`), and a relative path that climbs past the root with
+  `..` ends at the root (`v1.30.5`, #98: node-gyp, make);
+- `/proc/PID/exe` of another program of the rootfs names that program, not the
+  runner (`v1.30.7`, #108), and `execve("/proc/self/exe")` starts the same
+  program again;
+- `posix_spawn`/`execvpe` find a program in `PATH` as execvp does (they pass
+  over one that cannot be run, an empty `PATH` entry is the working directory),
+  and a script without a shebang: `execvp()` and `execvpe()` run it with
+  `/bin/sh`, `execve()` and `posix_spawnp()` answer ENOEXEC (`v1.30.3`);
+- `link()` answers EEXIST for a name that is there and leaves it, and `link()`
+  of a symlink makes a symlink to the same target;
+- `faccessat()` of a made `/proc` file with W_OK is refused;
+- `openat2()` with `RESOLVE_BENEATH` stays beneath its directory and refuses to
+  climb out; where the kernel has no `openat2()` (before 5.6) the call is
+  emulated: with `RESOLVE_*` flags by a walk of the components (the new file
+  `hook/openat2_walk.c`), else by `openat()`. GNU tar 1.35, which has no
+  fallback of its own, extracts on those kernels (`v1.29.2`, #84);
+- a datagram to a named Unix socket of the rootfs's `/tmp` (`sendto()`), and
+  `sem_open()` of a name opened again gives the same mapping (`v1.30.3`);
+- gosys: `getcwd()`, `execve()` of a program of the rootfs, of a script and of
+  a name without a slash, and a program started with an environment of its own.
+
+Also in the merged text, without a check of its own here: the Go toolchain
+finds the runner after an update of the app (`v1.30.7`, #102), cgo Go binaries
+are detected and given the gosys code (#101, #105), and the review of `v1.30.3`
+(`renameat2(RENAME_NOREPLACE)`, `lckpwdf`, inotify on a file that is not there
+yet, the DNS redirect table, `atfork`, the zstd setting call that called itself
+endlessly, the owner of the home folder).
+
+`tools/test-cortex-musl.sh` runs the checks with the installed hook and with
+this tree's, and prints the ones that changed.
 
 The shared object is **not** committed. `tools/build-cortex-musl.sh` builds it
 on GitHub Actions with a pinned aarch64 musl cross toolchain, and CI places it
 at `app/src/main/assets/cortex/libcortex-hook-musl-arm64.so` before Gradle.
 `cortex-exec.c` is built into `app/src/main/jniLibs/arm64-v8a/libcortex-exec.so`
-by the same script.
+by the same script, with `-mgeneral-regs-only`: the code a static program's
+`execve()` calls are sent to keeps the general registers of the program only, so
+it must not use the vector ones.
 
 Limitations: arm64 only. Static Go 1.19+ and static C/C++/Rust programs are
 path-mapped through gosys (see "Limitations" in `docs/CORTEX-MUSL.md` for what

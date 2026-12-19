@@ -30,6 +30,30 @@ int faccessat(int dirfd, const char *pathname, int mode, int flags) {
         return 0;
     }
 
+    // Writing is root's anywhere in the rootfs (files there are the app's own), but not where the
+    // app cannot write at all: a read-only file system (Android's /system), or a file of another
+    // user (/proc/cpuinfo, /sys). "test -w /proc/cpuinfo" was true, and programs that ask before
+    // writing then failed at the write.
+    if (mode & W_OK) {
+        char wbuf[PATH_MAX];
+        const char *target = rewrite_path_at(dirfd, pathname, wbuf, sizeof(wbuf));
+        if (target && cortex_libc_syscall(SYS_faccessat, dirfd, target, W_OK) != 0) {
+            int e = errno;
+            if (e == EROFS || e == ETXTBSY) {
+                errno = e;
+                return -1;
+            }
+            if (e == EACCES) {
+                struct stat real;
+                ids_load_app();
+                if (ow_real_fstatat(dirfd, target, &real, stat_flags) != 0 || real.st_uid != g_app_uid) {
+                    errno = EACCES;
+                    return -1;
+                }
+            }
+        }
+    }
+
     if (mode & X_OK) {
         if (S_ISDIR(st.st_mode)) return 0;
         if ((st.st_mode & 0111) != 0) return 0;
@@ -99,7 +123,7 @@ int fchmodat(int dirfd, const char *pathname, mode_t mode, int flags) {
     if (!orig_fchmodat) orig_fchmodat = (int (*)(int, const char *, mode_t, int))dlsym(RTLD_NEXT, "fchmodat");
     if (!orig_fchmodat) return -1;
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     int ret = orig_fchmodat(dirfd, target, mode, flags);
     if (ret != 0 && ((mode & 06000) != 0 || errno == EPERM || errno == EACCES || errno == ENOSYS)) {
         ret = orig_fchmodat(dirfd, target, mode & 01777, flags);
@@ -117,7 +141,7 @@ int unlink(const char *pathname) {
     if (!orig_unlink) orig_unlink = (int (*)(const char *))dlsym(RTLD_NEXT, "unlink");
     char buf[PATH_MAX];
     const char *target = rewrite_path(pathname, buf, sizeof(buf));
-    unlink_mapped_unix_socket(target);
+    int mapped_socket = unlink_mapped_unix_socket(target);
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
     int hardlinked = lookup_emulated_hardlink_at(AT_FDCWD, target, &hl_dev, &hl_ino);
@@ -131,6 +155,7 @@ int unlink(const char *pathname) {
     }
     if (ret == 0 && hardlinked) unregister_emulated_hardlink(hl_dev, hl_ino);
     if (ret == 0 && owned) ow_forget(ow_dev, ow_ino);
+    if (ret != 0 && errno == ENOENT && mapped_socket) return 0;
     return ret;
 }
 
@@ -139,12 +164,12 @@ int unlinkat(int dirfd, const char *pathname, int flags) {
     static int (*orig_unlinkat)(int, const char *, int) = NULL;
     if (!orig_unlinkat) orig_unlinkat = (int (*)(int, const char *, int))dlsym(RTLD_NEXT, "unlinkat");
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
-    int hardlinked = 0;
+    int hardlinked = 0, mapped_socket = 0;
     if (target) {
-        unlink_mapped_unix_socket(target);
+        mapped_socket = unlink_mapped_unix_socket(target);
         hardlinked = lookup_emulated_hardlink_at(dirfd, target, &hl_dev, &hl_ino);
     }
     uint64_t ow_dev = 0, ow_ino = 0;
@@ -156,6 +181,7 @@ int unlinkat(int dirfd, const char *pathname, int flags) {
     }
     if (ret == 0 && hardlinked) unregister_emulated_hardlink(hl_dev, hl_ino);
     if (ret == 0 && owned) ow_forget(ow_dev, ow_ino);
+    if (ret != 0 && errno == ENOENT && mapped_socket) return 0;
     return ret;
 }
 
@@ -197,7 +223,7 @@ int mkdirat(int dirfd, const char *pathname, mode_t mode) {
     static int (*orig_mkdirat)(int, const char *, mode_t) = NULL;
     if (!orig_mkdirat) orig_mkdirat = (int (*)(int, const char *, mode_t))dlsym(RTLD_NEXT, "mkdirat");
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     int ret = orig_mkdirat(dirfd, target, mode | NEW_DIR_OWNER_RIGHTS);
     if (ret != 0 && refused_in_repaired_dir(dirfd, target)) ret = orig_mkdirat(dirfd, target, mode | NEW_DIR_OWNER_RIGHTS);
     if (ret == 0) ow_record_new_at(dirfd, target, AT_SYMLINK_NOFOLLOW);
@@ -208,12 +234,18 @@ int mkdirat(int dirfd, const char *pathname, mode_t mode) {
 // directory that does not exist is ENOENT. (It used to be made here, with 0755, so that the watch
 // was set: a program that waits for a directory to appear found it there, empty, and the program
 // meant to make it then could not.)
+// Hook inotify_add_watch. The path is mapped, and the kernel's answer is given as it is: a
+// directory that does not exist is ENOENT. (It used to be made here, with 0755, so that the watch
+// was set: a program that waits for a directory to appear found it there, empty, and the program
+// meant to make it then could not.)
 int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
     static int (*orig_inotify_add_watch)(int, const char *, uint32_t) = NULL;
     if (!orig_inotify_add_watch) orig_inotify_add_watch = (int (*)(int, const char *, uint32_t))dlsym(RTLD_NEXT, "inotify_add_watch");
     if (!pathname) return -1;
     char buf[PATH_MAX];
     const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    // A name that is not there is ENOENT, as the kernel says: a directory of that name was made
+    // instead, and the program's own file of that name could then not be written (EISDIR)
     return orig_inotify_add_watch ? orig_inotify_add_watch(fd, target, mask) : -1;
 }
 
@@ -253,8 +285,8 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     if (!orig_renameat) orig_renameat = (int (*)(int, const char *, int, const char *))dlsym(RTLD_NEXT, "renameat");
     char buf1[PATH_MAX];
     char buf2[PATH_MAX];
-    const char *target_old = (oldpath && oldpath[0] == '/') ? rewrite_path(oldpath, buf1, sizeof(buf1)) : oldpath;
-    const char *target_new = (newpath && newpath[0] == '/') ? rewrite_path(newpath, buf2, sizeof(buf2)) : newpath;
+    const char *target_old = rewrite_path_at(olddirfd, oldpath, buf1, sizeof(buf1));
+    const char *target_new = rewrite_path_at(newdirfd, newpath, buf2, sizeof(buf2));
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
     int hardlinked = lookup_emulated_hardlink_at(newdirfd, target_new, &hl_dev, &hl_ino);
@@ -276,17 +308,35 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     return ret;
 }
 
+// renameat2() where the kernel or the file system has none (ENOSYS, or EINVAL for the flag on
+// FUSE and old kernels): RENAME_NOREPLACE as a check and a rename, the other flags refused. The
+// flags were dropped, and "mv -n" replaced the file it was told to keep.
+static int renameat2_fallback(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags) {
+    if (flags == 0) return renameat(olddirfd, oldpath, newdirfd, newpath);
+    if (flags != RENAME_NOREPLACE) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct stat st;
+    if (fstatat(newdirfd, newpath, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (errno != ENOENT) return -1;
+    return renameat(olddirfd, oldpath, newdirfd, newpath);
+}
+
 // Hook renameat2
 int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags) {
     static int (*orig_renameat2)(int, const char *, int, const char *, unsigned int) = NULL;
     if (!orig_renameat2) {
         orig_renameat2 = (int (*)(int, const char *, int, const char *, unsigned int))dlsym(RTLD_NEXT, "renameat2");
-        if (!orig_renameat2) return renameat(olddirfd, oldpath, newdirfd, newpath);
+        if (!orig_renameat2) return renameat2_fallback(olddirfd, oldpath, newdirfd, newpath, flags);
     }
     char buf1[PATH_MAX];
     char buf2[PATH_MAX];
-    const char *target_old = (oldpath && oldpath[0] == '/') ? rewrite_path(oldpath, buf1, sizeof(buf1)) : oldpath;
-    const char *target_new = (newpath && newpath[0] == '/') ? rewrite_path(newpath, buf2, sizeof(buf2)) : newpath;
+    const char *target_old = rewrite_path_at(olddirfd, oldpath, buf1, sizeof(buf1));
+    const char *target_new = rewrite_path_at(newdirfd, newpath, buf2, sizeof(buf2));
     dev_t hl_dev = 0;
     ino_t hl_ino = 0;
     // RENAME_EXCHANGE keeps both files, so nothing is replaced.
@@ -303,6 +353,10 @@ int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpa
             hardlinked = !(flags & RENAME_EXCHANGE) && lookup_emulated_hardlink_at(newdirfd, target_new, &hl_dev, &hl_ino);
             ret = orig_renameat2(olddirfd, target_old, newdirfd, target_new, flags);
         }
+    }
+    if (ret != 0 && flags == RENAME_NOREPLACE && (errno == ENOSYS || errno == EINVAL)) {
+        // renameat() below keeps the tables of the hardlinks and owners itself
+        return renameat2_fallback(olddirfd, oldpath, newdirfd, newpath, flags);
     }
     if (ret == 0 && hardlinked) unregister_emulated_hardlink(hl_dev, hl_ino);
     if (ret == 0 && owned) ow_forget(ow_dev, ow_ino);
@@ -331,6 +385,9 @@ ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
     if (is_proc_self_exe(pathname)) {
         ssize_t exe_len = handle_proc_self_exe(buf, bufsiz);
         if (exe_len >= 0) return exe_len;
+    } else {
+        ssize_t exe_len = handle_proc_pid_exe(pathname, buf, bufsiz);
+        if (exe_len >= 0) return exe_len;
     }
     static ssize_t (*orig_readlink)(const char *, char *, size_t) = NULL;
     if (!orig_readlink) orig_readlink = (ssize_t (*)(const char *, char *, size_t))dlsym(RTLD_NEXT, "readlink");
@@ -354,11 +411,14 @@ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
     if (is_proc_self_exe(pathname)) {
         ssize_t exe_len = handle_proc_self_exe(buf, bufsiz);
         if (exe_len >= 0) return exe_len;
+    } else if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
+        ssize_t exe_len = handle_proc_pid_exe(pathname, buf, bufsiz);
+        if (exe_len >= 0) return exe_len;
     }
     static ssize_t (*orig_readlinkat)(int, const char *, char *, size_t) = NULL;
     if (!orig_readlinkat) orig_readlinkat = (ssize_t (*)(int, const char *, char *, size_t))dlsym(RTLD_NEXT, "readlinkat");
     char pbuf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, pbuf, sizeof(pbuf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, pbuf, sizeof(pbuf));
     char full[PATH_MAX];
     char *into = bufsiz < sizeof(full) ? full : buf;
     size_t into_size = bufsiz < sizeof(full) ? sizeof(full) : bufsiz;
@@ -523,13 +583,13 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
     static int (*orig_linkat)(int, const char *, int, const char *, int) = NULL;
     if (!orig_linkat) orig_linkat = (int (*)(int, const char *, int, const char *, int))dlsym(RTLD_NEXT, "linkat");
     char obuf[PATH_MAX], nbuf[PATH_MAX];
-    const char *rold = (oldpath && oldpath[0] == '/') ? rewrite_path(oldpath, obuf, sizeof(obuf)) : oldpath;
-    const char *rnew = (newpath && newpath[0] == '/') ? rewrite_path(newpath, nbuf, sizeof(nbuf)) : newpath;
+    const char *rold = rewrite_path_at(olddirfd, oldpath, obuf, sizeof(obuf));
+    const char *rnew = rewrite_path_at(newdirfd, newpath, nbuf, sizeof(nbuf));
     int saved_errno = errno;
     int ret = orig_linkat ? orig_linkat(olddirfd, rold, newdirfd, rnew, flags) : -1;
     if (ret != 0 && orig_linkat && refused_in_repaired_dir(newdirfd, rnew)) ret = orig_linkat(olddirfd, rold, newdirfd, rnew, flags);
     if (ret != 0 && (errno == EXDEV || errno == EPERM || errno == EACCES || errno == ENOTSUP || errno == ENOSYS)) {
-        ret = cortex_emulate_hardlinkat(olddirfd, rold, newdirfd, rnew);
+        ret = cortex_emulate_hardlinkat_flags(olddirfd, rold, newdirfd, rnew, flags);
     }
     // A link that was made leaves the caller's errno as it was: the copy is made after the kernel's
     // refusal and a look at the new name, which left ENOENT after a successful link().
@@ -571,7 +631,7 @@ int futimesat(int dirfd, const char *pathname, const struct timeval times[2]) {
     static int (*orig_futimesat)(int, const char *, const struct timeval[2]) = NULL;
     if (!orig_futimesat) orig_futimesat = (int (*)(int, const char *, const struct timeval[2]))cortex_next((void *)futimesat, "futimesat");
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     return orig_futimesat ? orig_futimesat(dirfd, target, times) : -1;
 }
 
@@ -579,7 +639,7 @@ int utimensat(int dirfd, const char *pathname, const struct timespec times[2], i
     static int (*orig_utimensat)(int, const char *, const struct timespec[2], int) = NULL;
     if (!orig_utimensat) orig_utimensat = (int (*)(int, const char *, const struct timespec[2], int))cortex_next((void *)utimensat, "utimensat");
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rewrite_path_at(dirfd, pathname, buf, sizeof(buf));
     return orig_utimensat ? orig_utimensat(dirfd, target, times, flags) : -1;
 }
 
@@ -655,7 +715,8 @@ char *getcwd(char *buf, size_t size) {
     }
     init_cortex_hook();
     const char *shown = real;
-    size_t rlen = rootfs_prefix_len(real);
+    // A program made with Bun may get the real path (see cortex_bun_real_paths())
+    size_t rlen = cortex_bun_real_paths() ? 0 : rootfs_prefix_len(real);
     if (rlen > 0) {
         const char *sub = real + rlen;
         if (sub[0] == '\0') shown = "/";

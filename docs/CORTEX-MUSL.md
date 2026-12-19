@@ -28,7 +28,9 @@ The toolchain is the pinned Bootlin `aarch64--musl--stable-2026.08-1`
 toolchain's `NEEDED: libc.so` to Alpine's `libc.musl-aarch64.so.1`.
 `tools/build-gosys-musl.sh` also builds the freestanding gosys trampoline blob
 with the same compiler; the hook includes it, so Go programs get path mapping.
-The blob header is generated and not committed.
+The blob header is generated and not committed. The hook is linked with
+`-Bsymbolic-functions`, as upstream's is: its calls to its own functions go
+straight to them, never to a function of the same name in the program.
 
 Before anything is built, `tools/build-cortex-musl.sh` checks that the names
 spelled in more than one place of the app agree, and stops when they do not:
@@ -45,6 +47,24 @@ rootfs programs execute natively):
 apk add build-base
 CORTEX_CC=gcc tools/build-cortex-musl.sh
 ```
+
+The checks run inside a session of the app, on the device: Android's kernel
+starts only the runner the app installed, so they cannot run elsewhere.
+
+```sh
+tools/test-cortex-musl.sh --runner
+```
+
+The script builds the engine with gcc, makes two copies of the rootfs under
+the session's `tmp/cortex-selftest` (about twice the size of the rootfs: `rm
+-rf` it when done), compiles `tools/tests` into them, and runs them in each
+copy: once with the hook that is installed and once with the one just built,
+both through the installed runner — the hook is the difference —, then the
+runner just built, started inside the installed one. It prints the checks that
+changed and fails when one that passed with the installed hook fails with the
+new one. The checks named `runner-*` are the runner's: they pass once the
+runner of this tree is the installed one. `--quick` skips the Go part and
+`--no-build` the build.
 
 ## Runtime
 
@@ -95,13 +115,53 @@ loader's `--preload`/`--library-path` options — the name the program was
 started under (else the program's name) and its arguments are what `ps`,
 `top`, `pgrep -x`, `pidof` and a program reading its own arguments see.
 
-The `CORTEX_BUN` marker is a property of a bun binary itself: it is added for
-one when it starts and is not passed on to the programs it starts, so a bun
-binary's children and grandchildren keep the real host paths in getcwd() and
-the /proc/self/fd/N readlinks unless they are bun binaries themselves.
-Programs patched by an older hook build that mistook aarch64 syscall 80
-(fstat) for fchmodat (53) still run: the trap handler answers their trapped
-fstat sites with the plain call.
+Programs that make system calls of their own — those made with Bun (bun itself
+and the single files `bun build --compile` makes, opencode among them) and Rust
+programs that use rustix — are not covered by the hook's C library functions.
+On arm64 the hook, once it is loaded into one, changes the `svc #0` of the
+calls that take a path in the program's own code, in memory only, into branches
+to small stubs that map the path as the hook does, make the call and return
+with the other registers kept. Only the pages with such a call become memory of
+the process's own. Where the calls are is kept, with the file's size and time,
+in the `user.cortex.rawsvc` extended attribute of the program's file, so a
+program is looked through once. The program then sees the guest paths
+everywhere: in `getcwd()`, in `/proc/self/cwd` and in the `/proc/self/fd/N`
+links as well. `CORTEX_RAW_PATHS=0` leaves every program as it is. This is
+upstream's design of v1.30.6 and v1.30.7; this port's first one — traps written
+into the program's file (`brk #0x3e8`) and answered by a SIGTRAP handler, with a
+`CORTEX_BUN` marker in the environment — is gone with its handler. A program
+that it had changed is set right at its next start under this build: the traps
+that were calls with a path are the stubs' sites again, every other one gets
+its `svc #0` back, in memory and in the file, so that the next start finds a
+clean one. That includes the traps of the build before that one, which had
+taken fstat (80) for fchmodat (53): the number of a call is read from the
+program's code again, not from a list.
+
+Static programs start other programs through the exec runner too (upstream
+#99). A statically linked program makes its system calls itself, so its
+`execve()` used to go to the kernel as it was written: `/bin/sh` was Android's
+shell, and a program of the rootfs was refused. The hook finds the places where
+such a program calls `execve()` or `execveat()` and keeps them, with the file's
+size and time, in the `user.cortex.execsites` extended attribute of its file;
+the runner, before it starts the program, makes each of those calls go to code
+of its own, which starts the program as every program of the rootfs is started:
+through the loader, the hook and bash (else BusyBox's sh, in a rootfs without
+bash). That is for a static program that had no room for the gosys code (see
+"Limitations"); one with room gets that code, which starts programs itself.
+
+The runner a program is started through is the one its environment names
+(`CORTEX_EXEC_RUNNER`, which the hook writes into the environment of every
+program), else the one the kernel started. A static program patched before an
+update of the app carries the path of the runner of that day, in a directory
+that is gone after the update; it still starts programs (upstream #102).
+
+`/..` is `/`, and a relative path that climbs past the root with `..` ends at
+the root, as on any Linux system (make and node-gyp rely on it).
+`execve("/proc/self/exe")` starts the same program again, in dynamic, Go and
+static programs alike, and `/proc/PID/exe` of another program of the rootfs
+names that program, not the runner. A script without a shebang is run with
+`/bin/sh` by `execvp()` and `execvpe()`; `execve()` answers `ENOEXEC`, as the
+kernel does.
 
 Before every session the rootfs links are rewritten to host-absolute targets
 (the hook's `readlink()` hides the prefix from guest programs). `/bin`,
@@ -142,7 +202,10 @@ Settings shows the engine as a read-only row: **Engine: Cortex (musl)**.
   only the call sites gosys recognises are mapped (`mov x8, #nr` or
   `mov x8, xN` followed by `svc #0`), as many as fit in the padding between
   its segments: the blocked system calls among the remaining sites get the
-  seccomp patch, and the others stay raw. No hook is loaded into such a
+  seccomp patch, and the others stay raw. A static program whose segments
+  leave no room for the code gets none: its `execve()` calls are routed through
+  the exec runner (see "Runtime"), the blocked calls among its raw sites get
+  the seccomp patch, and the rest stays raw. No hook is loaded into such a
   program, so it also sees the app's real uid and the real file owners.
 - Android's seccomp filter still applies. The hook has Cortex's SIGSYS handler
   for C programs, and the gosys code answers the same blocked system calls
@@ -151,11 +214,12 @@ Settings shows the engine as a read-only row: **Engine: Cortex (musl)**.
   so Go falls back to the plain calls. A program that makes other raw
   syscalls without going through libc or gosys can still be stopped by the
   kernel.
-- System calls that bypass both the hook and gosys see the host: inline
-  assembly in a dynamic program, or the unmapped sites of a static one. A raw
-  `getcwd` answers the backing app path. Calls through libc, and the
-  gosys-patched programs, answer the guest path. The bash prompt strips
-  `CORTEX_ROOT` from what it shows.
+- System calls that bypass both the hook and gosys see the host: the inline
+  assembly of a dynamic program, for the calls the in-memory patch does not
+  map (those that take no path), or the unmapped sites of a static one. A raw
+  `getcwd` answers the backing app path from such a site only. Calls through
+  libc, the patched sites of a dynamic program and the gosys code answer the
+  guest path. The bash prompt strips `CORTEX_ROOT` from what it shows.
 - File ownership is emulated, as in Cortex. There is no real `mount`,
   systemd, or kernel module support.
 - What `/proc` says of a process follows the ids it presents: the owner of its
