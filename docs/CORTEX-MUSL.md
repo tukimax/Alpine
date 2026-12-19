@@ -15,19 +15,24 @@ rootfs) is private to that package.
 
 ## Build
 
-Building stays on GitHub Actions; no prebuilt `.so` is committed.
+The engine is built on an aarch64 Alpine host with gcc and **committed** with
+its sources:
 
-- `.github/workflows/cortex-musl.yml` — builds the musl hook and the runner,
-  then uploads the engine artifact used by the APK workflows.
-- `.github/workflows/build.yml` — builds the unsigned beta APK on every push
-  to `beta`; it builds the musl engine first.
-- `.github/workflows/release.yml` — signed beta APK on demand.
+- `app/src/main/assets/cortex/libcortex-hook-musl-arm64.so` — the hook;
+- `app/src/main/jniLibs/arm64-v8a/libcortex-exec.so` — the runner;
+- `app/src/main/assets/cortex/engine.stamp` — the engine sources both were
+  built from.
 
-The toolchain is the pinned Bootlin `aarch64--musl--stable-2026.08-1`
-(aarch64 musl, GCC 15.3), cached by Actions. `patchelf` retargets the Bootlin
-toolchain's `NEEDED: libc.so` to Alpine's `libc.musl-aarch64.so.1`.
-`tools/build-gosys-musl.sh` also builds the freestanding gosys trampoline blob
-with the same compiler; the hook includes it, so Go programs get path mapping.
+After a change of the engine's sources, build again and commit the three
+together (the runner and the rootfs programs run natively, no qemu):
+
+```sh
+apk add build-base binutils
+CORTEX_CC=gcc tools/build-cortex-musl.sh
+```
+
+`tools/build-gosys-musl.sh` builds the freestanding gosys trampoline blob with
+the same compiler; the hook includes it, so Go programs get path mapping.
 The blob header is generated and not committed. The hook is linked with
 `-Bsymbolic-functions`, as upstream's is: its calls to its own functions go
 straight to them, never to a function of the same name in the program.
@@ -40,13 +45,26 @@ the rootfs' library directories (`k_rootfs_lib_dirs` and the launch script's
 `LD_LIBRARY_PATH`), and where the hook is installed in the rootfs. A list it
 cannot find counts as a difference.
 
-Local build on an aarch64 Alpine host (no qemu needed — the runner and the
-rootfs programs execute natively):
+The workflows build no engine. Each runs `tools/check-cortex-musl.sh` on the
+committed one instead, and goes on to the APK: the hook and the runner are
+there, are AArch64, the hook needs Alpine's C library alone and no glibc symbol
+versions, every LOAD segment of both is on 16 KB pages, and the stamp equals
+the engine sources of the commit — so a change of the sources without a
+rebuild stops the build.
 
-```sh
-apk add build-base
-CORTEX_CC=gcc tools/build-cortex-musl.sh
-```
+- `.github/workflows/cortex-musl.yml` — the check alone, on a push to `beta`
+  that touches the engine.
+- `.github/workflows/build.yml` — the unsigned beta APK, on demand.
+- `.github/workflows/release.yml` — the signed beta APK, on demand.
+
+`tools/build-cortex-musl.sh` also builds with the pinned Bootlin
+`aarch64--musl--stable-2026.08-1` cross toolchain (aarch64 musl, GCC 15.3),
+which it downloads when `CORTEX_CC` is not set: its host programs need a
+glibc system, and `patchelf` then renames the hook's `NEEDED: libc.so` to
+Alpine's `libc.musl-aarch64.so.1`, on 16 KB pages (`--page-size 16384`: the
+longer name makes patchelf move the end of the file to a LOAD segment of its
+own). The committed binaries are not built that way: they come from Alpine's
+own gcc, the compiler of the rootfs they run in.
 
 The checks run inside a session of the app, on the device: Android's kernel
 starts only the runner the app installed, so they cannot run elsewhere.

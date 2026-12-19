@@ -1,9 +1,12 @@
-# Generated Cortex assets
+# Cortex engine
 
-`libcortex-hook-musl-arm64.so` is built by `tools/build-cortex-musl.sh` on
-GitHub Actions and placed here before the Gradle build. It is intentionally not
-committed: the beta branch always compiles the hook from `app/src/main/cpp/cortex`.
+`libcortex-hook-musl-arm64.so` is built from `app/src/main/cpp/cortex` by
+`tools/build-cortex-musl.sh` on an aarch64 Alpine host (`CORTEX_CC=gcc`), and
+committed here with `libcortex-exec.so` in `app/src/main/jniLibs/arm64-v8a/`
+and `engine.stamp`, which records the engine sources both were built from. The
+workflows do not build them: `tools/check-cortex-musl.sh` checks that they are
+there and belong to the sources of the commit.
 
-A local build without the musl toolchain will not contain this file; a session
-then fails with "Cortex engine is missing from this APK". There is no proot
-fallback.
+After a change of the engine's sources, build again and commit all three. An
+APK built without the hook starts no session: "Cortex engine is missing from
+this APK". There is no proot fallback.

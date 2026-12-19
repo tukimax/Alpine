@@ -14,10 +14,10 @@
 # checks named runner-* in the battery are that runner's work: both runs fail them until the
 # runner of this tree is the installed one.
 #
-# --quick skips the Go part, --no-build the build. The copies of the rootfs are made under
-# tmp/cortex-selftest of the session's rootfs (the app's own storage: nothing outside it is
-# written); that directory is removed at the start of the next run, and is about twice the size of
-# the rootfs: rm -rf it when done.
+# --quick skips the Go part; --no-build tests the engine that is committed, as it is. The copies of
+# the rootfs are made under tmp/cortex-selftest of the session's rootfs (the app's own storage:
+# nothing outside it is written); that directory is removed at the start of the next run, and is
+# about twice the size of the rootfs: rm -rf it when done.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)

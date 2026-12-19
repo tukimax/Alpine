@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
-# Builds the musl/Alpine parts of the Cortex beta engine.
+# Builds the musl/Alpine parts of the Cortex engine, to be committed with its sources:
 #
 #   app/src/main/assets/cortex/libcortex-hook-musl-arm64.so   (guest LD_PRELOAD hook)
 #   app/src/main/jniLibs/arm64-v8a/libcortex-exec.so          (Android W^X runner)
+#   app/src/main/assets/cortex/engine.stamp                   (the sources they were built from)
 #
-# CI downloads a pinned Bootlin aarch64 musl toolchain. For a local check with
-# an aarch64 musl host, set CORTEX_CC (for example CORTEX_CC=gcc on Alpine).
+# On an aarch64 Alpine host (apk add build-base binutils):
+#
+#   CORTEX_CC=gcc tools/build-cortex-musl.sh
+#
+# Without CORTEX_CC, the pinned Bootlin aarch64 musl cross toolchain is downloaded instead (for
+# another machine): the hook then needs libc.so, which patchelf renames to Alpine's
+# libc.musl-aarch64.so.1. The workflows do not build the engine: tools/check-cortex-musl.sh checks
+# the committed binaries.
 #
 # Before anything is built, check_in_sync() below compares the names that are
 # spelled in more than one place of the app.
@@ -151,42 +158,30 @@ runner=app/src/main/jniLibs/arm64-v8a/libcortex-exec.so
 # Bootlin's musl libc.so has no SONAME, so the linker records NEEDED=libc.so.
 # Alpine's libc is the loader with SONAME libc.musl-aarch64.so.1; matching it
 # avoids loading a second libc from /usr/lib/libc.so at runtime.
+# --page-size 16384: the longer name does not fit where the old one was, and
+# patchelf moves the end of the file to a LOAD segment of its own, aligned to
+# the page size it assumes for the machine: 64 KB on aarch64 (4 KB before its
+# 0.15), not the 16 KB the hook is linked for. So stated, every LOAD segment
+# of the hook is on 16 KB pages, as a device with such a page size needs.
 if command -v readelf >/dev/null 2>&1 && [ "$(readelf -d "$hook" | grep -c 'Shared library: \[libc\.so\]')" != 0 ]; then
     if ! command -v patchelf >/dev/null 2>&1; then
         echo "build-cortex-musl: patchelf is required to retarget libc.so" >&2
         exit 1
     fi
-    patchelf --replace-needed libc.so libc.musl-aarch64.so.1 "$hook"
+    if ! patchelf --help 2>&1 | grep -- '--page-size' >/dev/null; then
+        echo "build-cortex-musl: patchelf has no --page-size: version 0.14 or newer is needed" >&2
+        exit 1
+    fi
+    patchelf --page-size 16384 --replace-needed libc.so libc.musl-aarch64.so.1 "$hook"
 fi
 
 chmod 0644 "$hook"
 chmod 0755 "$runner"
 
-# grep without -q in these pipes: with "set -o pipefail", a grep -q that has its answer closes
-# the pipe while readelf still writes, readelf ends with SIGPIPE, and the check fails by chance
-if command -v readelf >/dev/null 2>&1; then
-    readelf -h "$runner" | grep 'AArch64' >/dev/null
-    if readelf -d "$runner" | grep '(NEEDED)' >/dev/null; then
-        echo "build-cortex-musl: runner has a DT_NEEDED entry" >&2
-        exit 1
-    fi
-    readelf -d "$hook" | grep 'libc.musl-aarch64.so.1' >/dev/null
-    if readelf -d "$hook" | grep '(NEEDED)' | grep -v 'libc.musl-aarch64.so.1' >/dev/null; then
-        echo "build-cortex-musl: hook has unexpected DT_NEEDED entries:" >&2
-        readelf -d "$hook" | grep '(NEEDED)' >&2
-        exit 1
-    fi
-    if readelf -V "$hook" 2>/dev/null | grep 'GLIBC_' >/dev/null; then
-        echo "build-cortex-musl: hook still requires glibc symbol versions" >&2
-        exit 1
-    fi
-    # every LOAD segment ends with the alignment 0x4000 in the Align column of its line
-    if [ "$(readelf -lW "$hook" | grep -E '^  LOAD ' | grep -c -v -E ' 0x4000$')" != 0 ] ||
-       [ "$(readelf -lW "$hook" | grep -c -E '^  LOAD ')" = 0 ]; then
-        echo "build-cortex-musl: hook LOAD segments are not 16 KB aligned" >&2
-        exit 1
-    fi
-fi
+# The checks (AArch64, Alpine's C library alone, no glibc symbol versions, LOAD segments on 16 KB
+# pages) are tools/check-cortex-musl.sh's, which the workflows run on the committed binaries; and
+# the stamp that says these binaries were built from the engine's sources of this tree.
+CORTEX_ENGINE_BUILT_WITH="$("$CC" --version | head -n 1)" "$root/tools/check-cortex-musl.sh" --write-stamp
 
 ls -lh "$hook" "$runner"
 echo "Cortex musl engine built."

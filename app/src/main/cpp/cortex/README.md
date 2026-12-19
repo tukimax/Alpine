@@ -203,13 +203,15 @@ endlessly, the owner of the home folder).
 `tools/test-cortex-musl.sh` runs the checks with the installed hook and with
 this tree's, and prints the ones that changed.
 
-The shared object is **not** committed. `tools/build-cortex-musl.sh` builds it
-on GitHub Actions with a pinned aarch64 musl cross toolchain, and CI places it
-at `app/src/main/assets/cortex/libcortex-hook-musl-arm64.so` before Gradle.
-`cortex-exec.c` is built into `app/src/main/jniLibs/arm64-v8a/libcortex-exec.so`
-by the same script, with `-mgeneral-regs-only`: the code a static program's
-`execve()` calls are sent to keeps the general registers of the program only, so
-it must not use the vector ones.
+The shared object **is** committed, as the runner is: `tools/build-cortex-musl.sh`
+builds it on an aarch64 Alpine host with gcc (`CORTEX_CC=gcc`) into
+`app/src/main/assets/cortex/libcortex-hook-musl-arm64.so`, and
+`cortex-exec.c` into `app/src/main/jniLibs/arm64-v8a/libcortex-exec.so`, with
+`-mgeneral-regs-only`: the code a static program's `execve()` calls are sent to
+keeps the general registers of the program only, so it must not use the vector
+ones. The two are committed with `engine.stamp`, the sources they were built
+from; the workflows build nothing and run `tools/check-cortex-musl.sh`, which
+stops them when the sources changed without a rebuild.
 
 Limitations: arm64 only. Static Go 1.19+ and static C/C++/Rust programs are
 path-mapped through gosys (see "Limitations" in `docs/CORTEX-MUSL.md` for what

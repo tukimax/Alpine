@@ -19,17 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache pinned musl toolchain
-        uses: actions/cache@v4
-        with:
-          path: .cache/cortex-toolchain
-          key: cortex-musl-toolchain-2026.08-1
-
-      - name: Install patchelf
-        run: sudo apt-get update && sudo apt-get install -y patchelf
-
-      - name: Build Cortex musl engine
-        run: tools/build-cortex-musl.sh
+      # The engine is committed (built on an aarch64 Alpine host with gcc): checked, not built
+      - name: Check the committed Cortex musl engine
+        run: tools/check-cortex-musl.sh
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5.6.0
