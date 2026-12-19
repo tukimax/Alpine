@@ -267,6 +267,7 @@ static int elf_is_go(int fd, const struct cortex_phdr *ph, int n) {
 #ifdef CORTEX_HAVE_GOSYS
 static int prepare_go_program(int fd, const char *path, const struct stat *st);
 static int prepare_rust_program(int fd, const char *path, const struct stat *st);
+static int go_is_go_by_code(int fd);
 static uint32_t go_blob_fingerprint(void);
 static int go_disabled(void);
 #endif
@@ -326,48 +327,63 @@ static int prepare_static_program_ex(const char *path, int go_only) {
     struct cortex_phdr ph[64];
     uint16_t machine = 0;
     int n = read_elf_phdrs(fd, &machine, ph, 64);
-    if (go_only && !(n >= 0 && machine == EM_AARCH64 && elf_is_go(fd, ph, n))) {
+    // Go's: by the note that says so, or (a cgo binary stripped without it) by Syscall6 being there
+    int is_go = n >= 0 && machine == EM_AARCH64 && elf_is_go(fd, ph, n);
+#ifdef CORTEX_HAVE_GOSYS
+    is_go = is_go || (n >= 0 && machine == EM_AARCH64 && go_is_go_by_code(fd));
+#endif
+    if (go_only && !is_go) {
         // Not a Go program: nothing to do, and next time one getxattr says so (every dynamic program
         // started comes here)
         if (n >= 0) fsetxattr(fd, CORTEX_STATIC_XATTR, marker, strlen(marker), 0);
         close(fd);
         return 0;
     }
-    if (n < 0 || (machine != EM_AARCH64 && machine != EM_ARM) || elf_is_go(fd, ph, n)) {
+    if (n < 0 || (machine != EM_AARCH64 && machine != EM_ARM)) {
+        close(fd);
+        return n < 0 ? -1 : 0;
+    }
+    if (is_go) {
         // A Go program has no C library for the hook to be loaded into: it gets code of its own
         int go_rc = 0;
 #ifdef CORTEX_HAVE_GOSYS
-        if (n >= 0 && machine == EM_AARCH64 && elf_is_go(fd, ph, n)) go_rc = prepare_go_program(fd, path, &st);
+        go_rc = prepare_go_program(fd, path, &st);
 #endif
-        if (n >= 0 && go_rc >= 0) {
+        if (go_rc >= 0) {
             struct stat after;
             if (fstat(fd, &after) == 0) static_marker(&after, marker, sizeof(marker));
             fsetxattr(fd, CORTEX_STATIC_XATTR, marker, strlen(marker), 0);
         }
-        close(fd);
-        return n < 0 || go_rc < 0 ? -1 : 0;
-    }
-
-    // A statically linked non-Go program (Rust, static C) carries its own libc and makes its
-    // system calls from its wrapper functions, so the preloaded hook never sees them either.
-    // The gosys code is added and every "mov x8, #nr; svc #0" site is redirected to it, which
-    // also answers the system calls Android's seccomp filter blocks (no SIGSYS for these).
+        if (go_rc != 0 || go_only) { // given the code, or failed to give it: nothing more is done to the file
+            close(fd);
+            return go_rc < 0 ? -1 : 0;
+        }
+        // No code given, for want of room between its segments (agy: a cgo binary with a C++
+        // library in it, packed): what is done below for a program that makes its calls from
+        // wrappers is done for it too. Its calls with a path stay as they were (upstream's runner
+        // maps them in memory: not in this port).
+    } else {
+        // A statically linked non-Go program (Rust, static C) carries its own libc and makes its
+        // system calls from its wrapper functions, so the preloaded hook never sees them either.
+        // The gosys code is added and every "mov x8, #nr; svc #0" site is redirected to it, which
+        // also answers the system calls Android's seccomp filter blocks (no SIGSYS for these).
 #ifdef CORTEX_HAVE_GOSYS
-    if (n >= 0 && machine == EM_AARCH64) {
-        int rust_rc = prepare_rust_program(fd, path, &st);
-        if (rust_rc < 0) {
-            close(fd);
-            return -1;
+        if (machine == EM_AARCH64) {
+            int rust_rc = prepare_rust_program(fd, path, &st);
+            if (rust_rc < 0) {
+                close(fd);
+                return -1;
+            }
+            if (rust_rc == 1) {
+                struct stat after;
+                if (fstat(fd, &after) == 0) static_marker(&after, marker, sizeof(marker));
+                fsetxattr(fd, CORTEX_STATIC_XATTR, marker, strlen(marker), 0);
+                close(fd);
+                return 0;
+            }
         }
-        if (rust_rc == 1) {
-            struct stat after;
-            if (fstat(fd, &after) == 0) static_marker(&after, marker, sizeof(marker));
-            fsetxattr(fd, CORTEX_STATIC_XATTR, marker, strlen(marker), 0);
-            close(fd);
-            return 0;
-        }
-    }
 #endif
+    }
 
     int total = 0;
     int wfd = -1;

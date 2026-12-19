@@ -372,9 +372,12 @@ static void load_elf(const char *path, uword pagesz, int check_interp, struct lo
 // that loads its own loader (the NDK's musl tools, relinterp) gets that loader from here.
 
 #include "exec_sites.h"
+#include "gosys/gosys_abi.h"
+#include "gosys/gosys_blob.h"
 
 #define SYS_fgetxattr 10
 #define SYS_faccessat 48
+#define SYS_readlinkat 78
 #define SYS_newfstatat 79
 #define SYS_fstat 80
 #define SYS_execve 221
@@ -866,6 +869,285 @@ static void cx_patch_exec_sites(const char *path, uword bias, uword pagesz, uwor
     }
 }
 
+static void cx_copy(char *dst, uword cap, const char *src);
+
+// ---- A Go program that got no code in its file: the code from this runner's memory -------------
+// (hook/go_programs.c has the other case.) The hook puts the gosys code into a static Go program's
+// file when its segments leave room for it. When they do not (agy, a cgo binary: eight bytes between
+// two of its segments), the program's calls stayed as they were written, and /root/... was looked
+// for in Android's tree. This runner holds the same code (the blob the hook embeds,
+// gosys/gosys_blob.h), and it holds the program before any of its code runs: the code is put in
+// memory within reach of the program's one system-call function, and that call branches to it as
+// it would to the file's. Nothing is written to the file; it is done again at each start. (The
+// code was written for Go's small stacks: upstream's runner, which patches every static program
+// with stubs of its own that run on the caller's stack, leaves Go's programs alone too.)
+
+// The instructions of Syscall6 up to its system call: x8 and x0 to x5 loaded from the stack, then
+// "svc #0" and "cmn x0, #4095" (hook/go_programs.c)
+static const uint32_t k_cx_syscall6[7] = {
+    0xf94007e8u, 0xf9400be0u, 0xf9400fe1u, 0xf94013e2u, 0xf94017e3u, 0xf9401be4u, 0xf9401fe5u,
+};
+#define CX_CMN_X0_4095 0xb13ffc1fu
+
+// Pieces of the program's code, by address
+#define CX_MAX_RANGES 16
+struct cx_ranges {
+    uword lo[CX_MAX_RANGES], hi[CX_MAX_RANGES];
+    unsigned n;
+};
+
+static void cx_add_range(struct cx_ranges *r, uword lo, uword hi) {
+    lo = (lo + 3) & ~(uword)3;
+    if (hi <= lo || r->n >= CX_MAX_RANGES) return;
+    unsigned i = r->n++;
+    while (i > 0 && r->lo[i - 1] > lo) {
+        r->lo[i] = r->lo[i - 1];
+        r->hi[i] = r->hi[i - 1];
+        i--;
+    }
+    r->lo[i] = lo;
+    r->hi[i] = hi;
+}
+
+// The code to look through: the executable sections when the file still has its section headers
+// (not the data an executable segment holds as well), else the executable segments
+static void cx_code_ranges(const char *path, const struct loaded_image *img, struct cx_ranges *r) {
+    r->n = 0;
+    const Elf_Phdr *ph = (const Elf_Phdr *)img->phdr;
+    int fd = (int)sc6(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+    if (fd >= 0) {
+        Elf_Ehdr eh;
+        if (pread_all(fd, &eh, sizeof(eh), 0) == (long)sizeof(eh) && eh.e_shoff && eh.e_shentsize == sizeof(Elf64_Shdr) &&
+            eh.e_shnum > 0 && eh.e_shnum <= 512) {
+            Elf64_Shdr sh;
+            for (uword i = 0; i < eh.e_shnum; i++) {
+                if (pread_all(fd, &sh, sizeof(sh), eh.e_shoff + i * sizeof(sh)) != (long)sizeof(sh)) {
+                    r->n = 0;
+                    break;
+                }
+                if (sh.sh_type == SHT_PROGBITS && (sh.sh_flags & SHF_EXECINSTR) && (sh.sh_flags & SHF_ALLOC) && sh.sh_size)
+                    cx_add_range(r, img->bias + sh.sh_addr, img->bias + sh.sh_addr + sh.sh_size);
+            }
+        }
+        sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    }
+    // each one must lie in an executable segment that is not writable, else the segments are taken
+    for (unsigned k = 0; k < r->n; k++) {
+        int ok = 0;
+        for (uword i = 0; i < img->phnum; i++) {
+            if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X) || (ph[i].p_flags & PF_W)) continue;
+            uword a = img->bias + ph[i].p_vaddr, e = a + ph[i].p_filesz;
+            if (r->lo[k] >= a && r->hi[k] <= e) ok = 1;
+        }
+        if (!ok) r->n = 0;
+    }
+    if (r->n > 0) return;
+    for (uword i = 0; i < img->phnum; i++) {
+        if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X) || (ph[i].p_flags & PF_W)) continue;
+        uword a = img->bias + ph[i].p_vaddr;
+        cx_add_range(r, a, a + ph[i].p_filesz);
+    }
+}
+
+static int cx_near_b(uword a, uword b) { // within reach of a "b"
+    uword d = a > b ? a - b : b - a;
+    return d < ((uword)1 << 27) - ((uword)1 << 20);
+}
+
+static uint32_t cx_b(uword from, uword to, uint32_t op) { // b / bl
+    return op | (uint32_t)(((long)(to - from) >> 2) & 0x3ffffff);
+}
+
+// Where Syscall6 makes its call (the "svc #0", or the branch that replaced it): the function is
+// there once, or this is not a program of Go 1.19 or newer and the answer is 0
+static uword cx_syscall6_site(const struct cx_ranges *r) {
+    uword site = 0;
+    for (unsigned k = 0; k < r->n; k++)
+        for (uword a = r->lo[k]; a + 36 <= r->hi[k]; a += 4) {
+            if (cx_get32(a) != k_cx_syscall6[0]) continue;
+            int same = 1;
+            for (int i = 1; i < 7 && same; i++) same = cx_get32(a + 4 * (uword)i) == k_cx_syscall6[i];
+            if (!same || cx_get32(a + 32) != CX_CMN_X0_4095) continue;
+            if (site) return 0;
+            site = a + 28;
+        }
+    return site;
+}
+
+// Memory for the code, size bytes, within reach of a "b" from `site`: in a hole between two of the
+// image's segments first (a big program's code is farther from both ends of its image than a "b"
+// reaches), else right below the image or after it. 0 when there is none.
+static uword cx_code_area(const struct loaded_image *img, uword site, uword size, uword pagesz) {
+    enum { MAX_SEG = 32 };
+    uword s[MAX_SEG], e[MAX_SEG];
+    unsigned n = 0;
+    const Elf_Phdr *ph = (const Elf_Phdr *)img->phdr;
+    for (uword i = 0; i < img->phnum && n < MAX_SEG; i++) {
+        if (ph[i].p_type != PT_LOAD) continue;
+        uword a = (img->bias + ph[i].p_vaddr) & ~(pagesz - 1);
+        uword b = (img->bias + ph[i].p_vaddr + ph[i].p_memsz + pagesz - 1) & ~(pagesz - 1);
+        unsigned k = n++;
+        while (k > 0 && s[k - 1] > a) {
+            s[k] = s[k - 1];
+            e[k] = e[k - 1];
+            k--;
+        }
+        s[k] = a;
+        e[k] = b;
+    }
+    if (n == 0) return 0;
+    const uword step = (uword)1 << 20;
+    for (int way = 0; way < 3; way++) {
+        for (uword k = 0; k < 64; k++) {
+            uword a;
+            if (way == 0) {
+                if (k + 1 >= n) break;
+                a = e[k]; // where the segment before ends, page-aligned
+                if (a + size > s[k + 1]) continue; // the hole is too small
+            } else if (way == 1) {
+                if (k * step + size + 0x10000 > s[0]) break;
+                a = (s[0] - k * step - size) & ~(pagesz - 1);
+            } else {
+                a = e[n - 1] + k * step;
+            }
+            if (!cx_near_b(site, a) || !cx_near_b(site, a + size)) {
+                if (way == 0) continue;
+                break; // farther on, it can only be worse
+            }
+            void *m = sys_mmap((void *)a, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (m == MAP_FAILED) continue;
+            if ((uword)m != a) {
+                sc6(SYS_munmap, (long)m, (long)size, 0, 0, 0, 0); // an old kernel took it as a hint only
+                continue;
+            }
+            return a;
+        }
+    }
+    return 0;
+}
+
+// A string of the header, packed after the ones before (hook/go_programs.c: go_pack_str())
+static int cx_pack_str(struct gosys_hdr *h, uword *used, uint16_t *off, uint16_t *len, const char *str, uword n) {
+    if (!str || n == 0) return 0;
+    if (n > 65535 || *used + n + 1 > GOSYS_STRINGS_MAX) return -1;
+    *off = (uint16_t)*used;
+    *len = (uint16_t)n;
+    memcpy(h->strings + *used, str, n);
+    h->strings[*used + n] = '\0';
+    *used += n + 1;
+    return 0;
+}
+
+static char g_cx_exe[4096]; // the program's file with links followed, as /proc/self/exe names it
+
+// Gives a Go program that has no gosys code in its file the code from this runner's memory (see
+// above). Anything unexpected leaves the program as it is.
+static void cx_go_code(const struct loaded_image *img, const char *bin, char **envp, uword envc, uword pagesz) {
+    if (g_cx_root_len == 0) return;
+    struct cx_ranges r;
+    cx_code_ranges(bin, img, &r);
+    uword site = cx_syscall6_site(&r);
+    if (!site || cx_get32(site) != 0xd4000001u) return; // not Go's, or the file has the code already
+    uword size = ((uword)GOSYS_BLOB_SIZE + pagesz - 1) & ~(pagesz - 1);
+    uword area = cx_code_area(img, site, size, pagesz);
+    if (!area) return;
+    void *scratch = sys_mmap(0, GOSYS_SCRATCH_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (scratch == MAP_FAILED) {
+        sc6(SYS_munmap, (long)area, (long)size, 0, 0, 0, 0);
+        return;
+    }
+
+    // The code, and the header the hook writes for a program it patches (go_make_header())
+    memcpy((void *)area, gosys_blob, GOSYS_BLOB_SIZE);
+    struct gosys_hdr *h = (struct gosys_hdr *)area;
+    h->flags = 0;
+    h->scratch_rel = (long)(uword)scratch - (long)area;
+    uword rl = g_cx_root_len, used = 1; // offset 0 stays NUL so unset string fields read as ""
+    char buf[4200];
+    cx_pack_str(h, &used, &h->root_off, &h->root_len, g_cx_root, rl);
+    int fd = (int)sc6(SYS_openat, AT_FDCWD, (long)bin, O_RDONLY, 0, 0, 0);
+    if (fd >= 0) {
+        char link[32] = "/proc/self/fd/";
+        uword k = 14, v = (uword)fd, div = 1;
+        while (v / div >= 10) div *= 10;
+        for (; div; div /= 10) link[k++] = (char)('0' + (v / div) % 10);
+        link[k] = '\0';
+        long rr = sc6(SYS_readlinkat, AT_FDCWD, (long)link, (long)g_cx_exe, (long)sizeof(g_cx_exe) - 1, 0, 0);
+        g_cx_exe[rr > 0 && g_cx_exe[0] == '/' ? rr : 0] = '\0';
+        sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    }
+    if (g_cx_exe[0] != '/' && g_cx_bin[0] == '/') cx_copy(g_cx_exe, sizeof(g_cx_exe), g_cx_bin);
+    const char *exe = g_cx_exe;
+    if (cx_in_root(exe)) {
+        exe += rl;
+        if (exe[0] == '\0') exe = "/";
+    }
+    cx_pack_str(h, &used, &h->exe_off, &h->exe_len, exe, c_strlen(exe));
+    cx_loader_path(buf, rl);
+    cx_pack_str(h, &used, &h->ldso_off, &h->ldso_len, buf, c_strlen(buf));
+    cx_cat(buf, g_cx_root, rl, "/usr/lib/libcortex-hook.so");
+    if (sc6(SYS_faccessat, AT_FDCWD, (long)buf, 0, 0, 0, 0) != 0) cx_cat(buf, g_cx_root, rl, "/lib/libcortex-hook.so");
+    if (sc6(SYS_faccessat, AT_FDCWD, (long)buf, 0, 0, 0, 0) == 0)
+        cx_pack_str(h, &used, &h->hook_off, &h->hook_len, buf, c_strlen(buf));
+    // The program that starts the others: bash, which can give them the argv[0] they are asked for.
+    // The kernel is asked whether the file is there: the hook is not loaded here to answer for it
+    // (arrays of characters, not of pointers: nothing relocates this runner's data, the kernel
+    // starts it without a dynamic linker)
+    static const char runners[4][16] = { "/usr/bin/bash", "/bin/bash", "/usr/bin/env", "/bin/env" };
+    for (uword i = 0; i < 4; i++) {
+        cx_cat(buf, g_cx_root, rl, runners[i]);
+        if (sc6(SYS_faccessat, AT_FDCWD, (long)buf, 0, 0, 0, 0) != 0) continue;
+        if (cx_pack_str(h, &used, &h->runner_off, &h->runner_len, buf, c_strlen(buf)) == 0 && i < 2)
+            h->flags |= GOSYS_FLAG_RUNNER_IS_BASH;
+        break;
+    }
+    uword n = 0;
+    static const char dirs[3][16] = { "/lib", "/usr/lib", "/usr/local/lib" };
+    for (uword i = 0; i < 3; i++) {
+        if (n + 1 + rl + c_strlen(dirs[i]) + 1 > sizeof(buf)) break;
+        if (i > 0) buf[n++] = ':';
+        memcpy(buf + n, g_cx_root, rl);
+        n += rl;
+        memcpy(buf + n, dirs[i], c_strlen(dirs[i]) + 1);
+        n += c_strlen(dirs[i]);
+    }
+    const char *libs = g_cx_libs ? g_cx_libs : buf;
+    cx_pack_str(h, &used, &h->libs_off, &h->libs_len, libs, c_strlen(libs));
+    const char *exec_runner = g_cx_self[0] == '/' ? g_cx_self : "";
+    for (uword i = 0; i < envc; i++)
+        if (c_strncmp(envp[i], "CORTEX_EXEC_RUNNER=", 19) == 0 && envp[i][19] == '/') {
+            exec_runner = envp[i] + 19;
+            break;
+        }
+    cx_pack_str(h, &used, &h->exec_runner_off, &h->exec_runner_len, exec_runner, c_strlen(exec_runner));
+    if (h->ldso_len == 0 || h->runner_len == 0) { // the rootfs's programs cannot be started
+        h->runner_len = 0;
+        h->runner_off = 0;
+    }
+
+    // The site and the thunk, as the patch of a file connects them (go_build_image())
+    uword thunk = area + GOSYS_THUNKS_OFF;
+    uint32_t to_entry = cx_b(thunk + 4, area + GOSYS_ENTRY_OFF, 0x94000000u);
+    uint32_t back = cx_b(thunk + 12, site + 4, 0x14000000u);
+    uint32_t to_thunk = cx_b(site, thunk, 0x14000000u);
+    if (!cx_own_page(site & ~(pagesz - 1), pagesz)) {
+        sc6(SYS_munmap, (long)scratch, (long)GOSYS_SCRATCH_SIZE, 0, 0, 0, 0);
+        sc6(SYS_munmap, (long)area, (long)size, 0, 0, 0, 0);
+        return;
+    }
+    cx_put32(thunk, 0xaa1e03f1u); // mov x17, x30
+    cx_put32(thunk + 4, to_entry); // bl entry
+    cx_put32(thunk + 8, 0xaa1103feu); // mov x30, x17
+    cx_put32(thunk + 12, back); // b the instruction after the call
+    cx_put32(site, to_thunk); // b thunk
+    sc6(SYS_mprotect, (long)area, (long)size, PROT_READ | PROT_EXEC, 0, 0, 0);
+    cx_flush_code(area, area + size);
+    for (unsigned i = 0; i < g_cx_npages; i++) {
+        sc6(SYS_mprotect, (long)g_cx_pages[i], (long)pagesz, PROT_READ | PROT_EXEC, 0, 0, 0);
+        cx_flush_code(g_cx_pages[i], g_cx_pages[i] + pagesz);
+    }
+}
+
 // The rootfs's dynamic linker, started through this runner with the program in its command line
 // (hook/exec.c, gosys): it is the loader of every dynamic program, and the hook takes their calls
 static int cx_is_ldso(const char *path) {
@@ -1029,9 +1311,13 @@ void cortex_exec_main(uword *orig_sp) {
             }
         }
         if (g_cx_root_len <= 1) g_cx_root_len = 0; // "/": nothing to map
-        // A static program: where it starts programs, for this runner (exec_sites.h). Go's programs
-        // have the gosys code (hook/go_programs.c) and no such record; the loader is never one
-        if (g_cx_root_len && !cx_is_ldso(bin_path)) cx_patch_exec_sites(bin_path, main_img.bias, pagesz, main_img.end);
+        // A static program: where it starts programs, for this runner (exec_sites.h); the loader is
+        // never one. A Go program that got no gosys code in its file (hook/go_programs.c) gets it
+        // from this runner's memory
+        if (g_cx_root_len && !cx_is_ldso(bin_path)) {
+            cx_patch_exec_sites(bin_path, main_img.bias, pagesz, main_img.end);
+            cx_go_code(&main_img, bin_path, envp, envc, pagesz);
+        }
     }
 #endif
 

@@ -74,6 +74,13 @@ for object in "$hook" "$runner"; do
     fi
 done
 
+# The kernel starts the runner without a dynamic linker: a relocation in it would stay as it was
+# linked (a pointer into nowhere), so there must be none
+if readelf -r "$runner" | grep 'R_AARCH64_' >/dev/null; then
+    readelf -r "$runner" >&2
+    fail "$runner has relocations: nothing applies them where it starts"
+fi
+
 # The binaries belong to the sources of this tree
 if [ "$write_stamp" = 1 ]; then
     echo "Cortex musl engine: OK, stamp of the sources written ($sources)"

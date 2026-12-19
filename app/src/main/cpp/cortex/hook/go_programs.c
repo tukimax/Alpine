@@ -105,6 +105,18 @@ static int64_t go_find_syscall6(int fd, const struct go_ph *ph, int n, int *foun
     return first;
 }
 
+// Whether a program is Go's by its code: Syscall6 is there once. elf_is_go() looks for the note
+// that says Go only, which a cgo binary built and stripped without it has not (agy).
+static int go_is_go_by_code(int fd) {
+    struct go_ph ph[GO_MAX_PH];
+    uint16_t etype = 0, machine = 0;
+    int n = go_read_phdrs(fd, ph, &etype, &machine);
+    if (n < 0 || machine != EM_AARCH64) return 0;
+    int found = 0;
+    go_find_syscall6(fd, ph, n, &found);
+    return found == 1;
+}
+
 // "b <delta>" / "bl <delta>" for a distance in bytes, or 0 when it does not fit
 static uint32_t go_branch(uint32_t base, int64_t delta) {
     if ((delta & 3) != 0 || delta >= (1LL << 27) || delta < -(1LL << 27)) return 0;
@@ -672,115 +684,130 @@ static void rust_build_image(unsigned char *img, uint64_t total, const struct go
     memcpy(img + total - sizeof(t), &t, sizeof(t));
 }
 
-// The reverse of a patch: every site branch to the added code is a "svc #0" again (found by its
-// target, so no list of them is kept anywhere): the sites of an older build branch to the entry
-// directly with "bl", the newer ones branch to their thunk with "b". The data segment is shortened
-// and the code is zeroed.
-// The sites of a patch that is gone: an earlier build's undo() did not find all the branches it had
-// put in (it looked for the thunks from the size of its own blob), emptied the added code and wrote
-// no trailer, and the program jumped into zeros at every such site. The original code has no branch
-// into the space between its segments (where the added code was), so a "b" or "bl" from the program's
-// code to there is one of them: the "svc #0" it was goes back. Returns how many were repaired, or
-// -1 when they could not be written (the program is then left as it is).
-static int rust_repair_lost_sites(int fd, const char *path, const struct stat *st, const struct go_ph *ph, int n) {
-    enum { CHUNK = 1 << 20, KEEP = 8 };
-    unsigned char *buf = (unsigned char *)malloc(CHUNK + KEEP);
-    if (!buf) return -1;
-    int found = 0, wfd = -1, made_writable = 0, rc = 0;
-    // the program's image: from the start of its first segment to the end of its last one
-    uint64_t lo = UINT64_MAX, hi = 0;
-    for (int j = 0; j < n; j++) {
-        if (ph[j].type != 1) continue;
-        if (ph[j].vaddr < lo) lo = ph[j].vaddr;
-        if (ph[j].vaddr + ph[j].memsz > hi) hi = ph[j].vaddr + ph[j].memsz;
+// ---- The sites of a patch of the gosys code, found again -------------------------------------
+// An address range of the program's image
+struct go_range {
+    uint64_t lo, hi;
+};
+
+// Whether the word at buf[o], a "b" or "bl", stands where the "svc #0" of a system-call site was:
+// within the CORTEX_STATIC_WINDOW instructions before it, with nothing between that ends such a
+// window (a64_ends_syscall_window()), one that loads x8 with its number (the forms
+// rust_find_sites() knows). A patch replaced exactly that "svc" with the branch, so a branch
+// there is a site of the patch. A word of the program's data that reads as a branch to the same
+// place has no such load before it, and is left alone: agy (a cgo Go binary of 316 MB, without
+// the note that says Go) has 83 words in its Go type tables that read as a branch into the gap
+// after a segment, and they were "svc #0" once, which broke its protobuf descriptors. `before`
+// is how many bytes of the same segment precede the word in buf.
+static int rust_is_site_branch(const unsigned char *buf, size_t o, uint64_t before) {
+    for (size_t i = 4; i <= 4 * (size_t)CORTEX_STATIC_WINDOW && i <= o && i <= before; i += 4) {
+        uint32_t insn = rd32(buf + o - i);
+        if ((insn & 0x7fe0001fu) == 0x52800008u || (insn & 0xffe0ffe0u) == 0xaa0003e0u ||
+            (insn & 0xffe0ffe0u) == 0x2a0003e0u || insn == 0x69412062u)
+            return 1;
+        if (a64_ends_syscall_window(insn)) return 0;
     }
+    return 0;
+}
+
+// Every "b"/"bl" of the program's executable segments to one of the ranges that stands where the
+// "svc #0" of a system-call site was (rust_is_site_branch()) is made a "svc #0" again in the
+// file: the sites of a patch of the gosys code. With wfd < 0 the file is opened for writing when
+// there is something to write, and its times are kept; a wfd given is used as it is and left
+// open. Returns how many sites were written, -1 when they could not be.
+static int rust_restore_sites(int fd, int wfd, const struct stat *st, const char *path, const struct go_ph *ph, int n,
+                              const struct go_range *ranges, int nranges) {
+    enum { CHUNK = 1 << 20, CTX = 4 * CORTEX_STATIC_WINDOW }; // CTX: what a word needs before it
+    unsigned char *buf = (unsigned char *)malloc(CHUNK + CTX);
+    if (!buf) return -1;
+    int found = 0, made_writable = 0, rc = 0, own = wfd < 0;
     for (int i = 0; i < n && rc == 0; i++) {
         if (ph[i].type != 1 || !(ph[i].flags & GO_PF_X) || ph[i].filesz == 0) continue;
         uint64_t pos = 0;
         while (pos < ph[i].filesz && rc == 0) {
-            uint64_t want = ph[i].filesz - pos;
-            if (want > CHUNK + KEEP) want = CHUNK + KEEP;
-            ssize_t got = pread(fd, buf, (size_t)want, (off_t)(ph[i].offset + pos));
-            if (got <= KEEP) break;
-            for (ssize_t o = 0; o + 4 <= got; o += 4) {
+            uint64_t left = ph[i].filesz - pos;
+            size_t want = left > CHUNK + CTX ? CHUNK + CTX : (size_t)left;
+            ssize_t got = pread(fd, buf, want, (off_t)(ph[i].offset + pos));
+            if (got <= 0) break;
+            // The first CTX bytes of a piece after the first are the end of the piece before,
+            // scanned there with what precedes them
+            size_t from = pos == 0 ? 0 : CTX;
+            for (size_t o = from; o + 4 <= (size_t)got; o += 4) {
                 uint32_t insn = rd32(buf + o);
                 if ((insn & 0x7c000000u) != 0x14000000u) continue; // b, bl
                 int64_t imm = (int64_t)((insn & 0x3ffffffu) << 2);
                 if (imm & (1 << 27)) imm -= (int64_t)1 << 28;
                 uint64_t target = ph[i].vaddr + pos + (uint64_t)o + (uint64_t)imm;
-                int in_segment = 0;
-                for (int j = 0; j < n && !in_segment; j++) {
-                    if (ph[j].type != 1) continue;
-                    if (target >= ph[j].vaddr && target < ph[j].vaddr + ph[j].memsz) in_segment = 1;
-                }
-                if (in_segment || target < lo || target >= hi) continue; // in a segment, or not in the image at all
+                int there = 0;
+                for (int k = 0; k < nranges && !there; k++) there = target >= ranges[k].lo && target < ranges[k].hi;
+                if (!there || !rust_is_site_branch(buf, o, pos + (uint64_t)o)) continue;
                 wr32(buf + o, 0xd4000001u); // svc #0
-                found++;
                 if (wfd < 0) {
                     wfd = go_open_for_write(fd, st, path, &made_writable);
                     if (wfd < 0) {
-                        rc = -1; // it runs as it is (ETXTBSY: repaired at its next start)
+                        rc = -1;
                         break;
                     }
                 }
-                if (pwrite(wfd, buf + o, 4, (off_t)(ph[i].offset + pos + (uint64_t)o)) != 4) rc = -1;
+                if (pwrite(wfd, buf + o, 4, (off_t)(ph[i].offset + pos + (uint64_t)o)) != 4) {
+                    rc = -1;
+                    break;
+                }
+                found++;
             }
-            if (pos + (uint64_t)got >= ph[i].filesz) break;
-            pos += (uint64_t)got - (KEEP - 4);
+            if (rc != 0 || pos + (uint64_t)got >= ph[i].filesz) break;
+            pos += (uint64_t)got - CTX; // the next piece starts CTX bytes before this one's end
         }
     }
     free(buf);
-    if (wfd >= 0) {
+    if (own && wfd >= 0) {
         const struct timespec times[2] = { st->st_atim, st->st_mtim };
         futimens(wfd, times);
         close(wfd);
+        if (made_writable) fchmod(fd, st->st_mode & 07777);
     }
-    if (made_writable) fchmod(fd, st->st_mode & 07777);
     return rc != 0 ? -1 : found;
 }
 
-static int rust_undo(int wfd, struct go_ph *ph, int n, int cave_seg, const struct gosys_trailer *tr) {
+// The sites of a patch that is gone: an earlier build's undo() did not find all the branches it
+// had put in, emptied the added code and wrote no trailer, and the program jumped into zeros at
+// every such site. The added code lay in the padding after the end of a segment (go_find_cave()),
+// at most 64 KB of it, before the next segment: every system-call site's branch to there is made
+// a "svc #0" again (rust_restore_sites()). Returns how many were repaired, or -1 when they could
+// not be written (the program is then left as it is).
+static int rust_repair_lost_sites(int fd, const char *path, const struct stat *st, const struct go_ph *ph, int n) {
+    struct go_range ranges[GO_MAX_PH];
+    int nranges = 0;
+    for (int i = 0; i < n && nranges < GO_MAX_PH; i++) {
+        if (ph[i].type != 1 || ph[i].filesz == 0 || ph[i].memsz != ph[i].filesz) continue;
+        uint64_t lo = go_align_up(ph[i].vaddr + ph[i].filesz, 64), hi = lo + 65536;
+        for (int j = 0; j < n; j++)
+            if (ph[j].type == 1 && ph[j].vaddr > ph[i].vaddr && ph[j].vaddr < hi) hi = ph[j].vaddr;
+        if (hi <= lo) continue;
+        ranges[nranges].lo = lo;
+        ranges[nranges].hi = hi;
+        nranges++;
+    }
+    if (nranges == 0) return 0;
+    return rust_restore_sites(fd, -1, st, path, ph, n, ranges, nranges);
+}
+
+// The reverse of a patch: every site branch to the added code is a "svc #0" again (found by its
+// target, so no list of them is kept anywhere): the sites of an older build branch to the entry
+// directly with "bl", the newer ones branch to their thunk with "b". The data segment is shortened
+// and the code is zeroed.
+static int rust_undo(int fd, int wfd, struct go_ph *ph, int n, int cave_seg, const struct gosys_trailer *tr) {
     uint64_t cave_off = ph[cave_seg].offset + ph[cave_seg].filesz - tr->total_size;
     uint64_t cave_v = ph[cave_seg].vaddr + (cave_off - ph[cave_seg].offset);
-    // The original code has no branch into what was padding: every "b" or "bl" from the program's
-    // own segments into the added code is a site of the earlier patch. (Its thunks were looked for
-    // from cave + GOSYS_BLOB_SIZE, the size of THIS build's blob: once the blob changed its size,
-    // the thunks of the earlier one lay below that, their sites stayed over the emptied cave, and
-    // the program jumped into zeros at its next start.)
-    uint64_t thunk_lo = cave_v, thunk_hi = cave_v + tr->total_size;
-    enum { CHUNK = 1 << 20, KEEP = 8 };
-    unsigned char *buf = (unsigned char *)malloc(CHUNK + KEEP);
-    if (!buf) return -1;
-    for (int i = 0; i < n; i++) {
-        if (ph[i].type != 1 || !(ph[i].flags & GO_PF_X) || ph[i].filesz == 0) continue;
-        uint64_t pos = 0;
-        while (pos < ph[i].filesz) {
-            uint64_t want = ph[i].filesz - pos;
-            if (want > CHUNK + KEEP) want = CHUNK + KEEP;
-            ssize_t got = pread(wfd, buf, (size_t)want, (off_t)(ph[i].offset + pos));
-            if (got <= KEEP) break;
-            for (ssize_t o = 0; o + 4 <= got; o += 4) {
-                uint32_t insn = rd32(buf + o);
-                int64_t imm = 0;
-                int is_site = 0;
-                if ((insn & 0x7c000000u) == 0x14000000u) { // b <thunk>, bl <old entry>
-                    imm = (int64_t)((insn & 0x3ffffffu) << 2);
-                    if (imm & (1 << 27)) imm -= (int64_t)1 << 28;
-                    uint64_t target = ph[i].vaddr + pos + (uint64_t)o + (uint64_t)imm;
-                    is_site = target >= thunk_lo && target < thunk_hi;
-                }
-                if (!is_site) continue;
-                wr32(buf + o, 0xd4000001u); // svc #0
-                if (pwrite(wfd, buf + o, 4, (off_t)(ph[i].offset + pos + (uint64_t)o)) != 4) {
-                    free(buf);
-                    return -1;
-                }
-            }
-            if (pos + (uint64_t)got >= ph[i].filesz) break;
-            pos += (uint64_t)got - (KEEP - 4);
-        }
-    }
-    free(buf);
+    // The original code has no system-call site that branches into what was padding: every "b" or
+    // "bl" from the program's own segments into the added code, where the "svc #0" of a site was,
+    // is a site of the earlier patch, whatever the size of its blob (its thunks were looked for
+    // from the size of THIS build's blob once: the thunks of an earlier one lay below that, their
+    // sites stayed over the emptied cave, and the program jumped into zeros at its next start).
+    struct go_range cave;
+    cave.lo = cave_v;
+    cave.hi = cave_v + tr->total_size;
+    if (rust_restore_sites(fd, wfd, 0, 0, ph, n, &cave, 1) < 0) return -1;
     unsigned char sz[16];
     go_wr64(sz, tr->text_orig_filesz);
     go_wr64(sz + 8, tr->text_orig_filesz);
@@ -891,7 +918,7 @@ static int prepare_rust_program(int fd, const char *path, const struct stat *st)
             free(sites);
             return -1;
         }
-        int rc = rust_undo(wfd, ph, n, cave_seg, &tr);
+        int rc = rust_undo(fd, wfd, ph, n, cave_seg, &tr);
         const struct timespec times[2] = { st->st_atim, st->st_mtim };
         futimens(wfd, times);
         close(wfd);
@@ -1081,7 +1108,7 @@ static int prepare_rust_program(int fd, const char *path, const struct stat *st)
             rc = -1;
             goto done;
         }
-        if (rust_undo(wfd, ph, n, cave_seg, &tr) != 0) {
+        if (rust_undo(fd, wfd, ph, n, cave_seg, &tr) != 0) {
             rc = -1;
             goto done;
         }

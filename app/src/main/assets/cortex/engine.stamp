@@ -1,5 +1,5 @@
 # tools/check-cortex-musl.sh: the two binaries beside this file were built from engine
 # sources whose sha256 is the value below. Build and commit them together with a change
 # of the sources: CORTEX_CC=gcc tools/build-cortex-musl.sh
-sha256 9a061104682e7ac109edfd9a9d946cb10c639e9cfad976887b648e78f9a19358
+sha256 96e85b15658a0fecf2c09200f980370e3fff67e77dc9853c69d379be50fa43c0
 built-with gcc (Alpine 15.2.0) 15.2.0

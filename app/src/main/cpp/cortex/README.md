@@ -92,12 +92,18 @@ of static glibc and Rust programs). In this port a static program gets the
 gosys code from the hook at its file before it starts (`hook/go_programs.c`),
 which maps its paths, answers the calls Android kills for and starts programs
 itself; and every dynamic program has the hook loaded, as the hook is built
-against the rootfs's own C library. The runner keeps two things of that work
-(`exec_sites.h`): the `execve()` calls of a static program that had no room for
-the gosys code, which the hook records in an extended attribute of the file and
-the runner routes (`user.cortex.execsites`, upstream #99); and the loading of
+against the rootfs's own C library. The runner keeps three things of that work:
+the `execve()` calls of a static program that had no room for the gosys code,
+which the hook records in an extended attribute of the file and the runner
+routes (`exec_sites.h`, `user.cortex.execsites`, upstream #99); the loading of
 `libc_musl.so` for a program that starts its own loader (the NDK's musl tools,
-relinterp, upstream #90). The system calls such a tool makes itself are not
+relinterp, upstream #90); and, for a Go program whose segments leave no room
+for the gosys code in its file (agy, a cgo binary: eight bytes between two of
+its segments), the code itself, from the runner's memory: the runner embeds the
+same blob as the hook (`gosys/gosys_blob.h`), puts it in a hole of the program's
+image within reach of `Syscall6`, and makes that call branch to it as the patch
+of a file would. Nothing is written to the file, and it is done again at each
+start. The system calls with a path that a tool of the NDK makes itself are not
 routed here.
 
 **Programs that make system calls of their own** (those made with Bun: bun
@@ -137,8 +143,20 @@ case is left out here.
   patch was undone is patched again, not left with none; and a program that an
   earlier build left with branches into the emptied room of its cave (its
   `rust_undo()` looked for its thunks with the size of the blob that was
-  current) is repaired at its next start (`rust_repair_lost_sites()`): every
-  branch from the program's own code into that room is a `svc #0` again.
+  current) is repaired at its next start (`rust_repair_lost_sites()`).
+- A branch that such a repair or an undo makes a `svc #0` again has to stand
+  where the system call of a site was: a load of x8 with its number within the
+  16 instructions before, and nothing between that ends such a window
+  (`rust_is_site_branch()`). The first form took every word of an executable
+  segment that read as a `b` or `bl` into the gap after a segment, and the
+  repair ran for every static program it saw: agy (316 MB, without the note
+  that says Go) lost 83 words of its Go type tables that way and died in
+  protobuf's descriptor database.
+- A Go program is known by `Syscall6` as well as by its note
+  (`go_is_go_by_code()`): a cgo binary built and stripped without the note took
+  the way of a static Rust or C program. One that gets no gosys code, for want
+  of room, gets the seccomp patch and the record of its `execve()` calls like
+  any static program (for the C library linked into it).
 - the seccomp patch of a static program (`a64_patch_seccomp_syscalls_lim()`)
   reads a call site only when it lies entirely in the segment.
 - `tools/build-cortex-musl.sh`: a `readelf ... | grep -q` check failed by chance

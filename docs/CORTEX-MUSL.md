@@ -167,6 +167,15 @@ through the loader, the hook and bash (else BusyBox's sh, in a rootfs without
 bash). That is for a static program that had no room for the gosys code (see
 "Limitations"); one with room gets that code, which starts programs itself.
 
+A static Go program whose segments leave no room for the gosys code in its file
+gets it from the exec runner instead: agy (Google's Antigravity CLI; on musl its
+installer takes a static cgo build) is one. The runner embeds the same code the
+hook puts into such files, places it in memory within reach of the program's one
+system-call function before the program runs, and makes that call branch to it.
+The program then sees the rootfs (`/root/...`, the working directory,
+`/proc/self/exe`) and starts the rootfs's programs like any Go program; the
+file is not changed, and it is done again at each start.
+
 The runner a program is started through is the one its environment names
 (`CORTEX_EXEC_RUNNER`, which the hook writes into the environment of every
 program), else the one the kernel started. A static program patched before an
@@ -216,7 +225,9 @@ Settings shows the engine as a read-only row: **Engine: Cortex (musl)**.
 - Dynamic musl programs are covered. Go 1.19+ programs (static ones and
   musl-linked dynamic ones such as Alpine's own `go` tool) and static C, C++
   and Rust programs are patched with the vendored gosys trampoline, which maps
-  their paths and answers `/proc/self/exe`. For a static C/C++/Rust program
+  their paths and answers `/proc/self/exe`. A Go program that has no room for
+  it in its file gets the code from the exec runner's memory (see "Runtime").
+  For a static C/C++/Rust program
   only the call sites gosys recognises are mapped (`mov x8, #nr` or
   `mov x8, xN` followed by `svc #0`), as many as fit in the padding between
   its segments: the blocked system calls among the remaining sites get the

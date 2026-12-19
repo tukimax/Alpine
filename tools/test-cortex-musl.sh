@@ -116,10 +116,12 @@ with() { # with HOOK ROOTFS SCRIPT (a path as the programs of the copy see it) [
 tests=$root/tools/tests
 for r in base new; do
     t=$out/$r/tmp/cortex-test
-    cp "$tests/battery.sh" "$tests/pymp.py" "$tests/gobuild.sh" "$tests/ld0.sh" "$tests/sitetest.sh" "$t/"
+    cp "$tests/battery.sh" "$tests/pymp.py" "$tests/gobuild.sh" "$tests/gocheck.sh" "$tests/ld0.sh" "$tests/sitetest.sh" "$tests/losepatch.py" "$t/"
     mkdir -p "$t/gosrc" && cp "$tests/gosrc/main.go" "$t/gosrc/"
     for c in t_exec t_file t_proc t_net t_shm; do gcc -O1 -Wall -o "$t/$c" "$tests/$c.c"; done
     for c in t_static t_site; do gcc -O1 -Wall -static -o "$t/$c" "$tests/$c.c"; done
+    gcc -O1 -Wall -static -o "$t/t_static_data" "$tests/t_static_data.c"
+    python3 "$tests/branchdata.py" "$t/t_static_data" > /dev/null   # its data: branches into the gap after a segment
     gcc -O1 -Wall -static -Wl,-z,max-page-size=4096 -o "$t/t_site_packed" "$tests/t_site.c"
 done
 cp "$hook" "$out/new/usr/lib/libcortex-hook.so"

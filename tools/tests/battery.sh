@@ -88,6 +88,21 @@ for t in t_exec t_file t_proc t_net t_shm; do [ -x $T/$t ] && $T/$t; done
 printf '#!/bin/sh\necho shebang-sh "$@"\n' > $T/s1.sh; chmod 755 $T/s1.sh
 # t_static and t_site have room for the gosys code: the hook gives it to them before they start
 [ -x $T/t_static ] && $T/t_static
+# The code the hook gave t_static, as an earlier build's undo() left it when it did not find all
+# the sites of its patch (tools/tests/losepatch.py): the hook finds them again, gives the code
+# again, and the program runs
+if [ -x $T/t_static ] && [ -f $T/losepatch.py ]; then
+  cp $T/t_static $T/t_static_lost
+  if python3 $T/losepatch.py $T/t_static_lost > $T/losepatch.out 2>&1; then
+    ck lost-sites-repaired "$($T/t_static_lost 2>&1 | grep -c 't_static: all passed')" 1
+  else
+    echo "INFO lost-sites-repaired: $(cat $T/losepatch.out)"
+  fi
+fi
+# A static program whose data holds words that read as branches into the gap after a segment
+# (tools/tests/branchdata.py): the hook prepares it, and the program checks that its data is as
+# it was
+[ -x $T/t_static_data ] && $T/t_static_data
 [ -x $T/t_site ] && $T/t_site
 # t_site_packed has none (its segments are packed), so the hook records where the program starts
 # others and the exec runner routes them (exec_sites.h): these checks are the runner's, hence
@@ -106,24 +121,15 @@ if [ -z "${CORTEX_TEST_QUICK:-}" ] && [ -d $T/gosrc ] && command -v go >/dev/nul
   grep '^INFO\|^---\|^rc=\|statically' $T/gobuild.out | cut -c1-120
 fi
 # the programs are run from the directory of their sources (what they print as the working directory)
-if [ -x $T/gostatic ]; then
-  for g in gostatic godyn; do
-    out=$(cd $T/gosrc && $T/$g 2>&1 | tr -d '\0')   # the raw getcwd() buffer ends in a NUL
-    gock() { got=$(printf '%s\n' "$out" | grep -m1 "^$2: " | sed "s/^$2: //"); if [ "$got" = "$3" ]; then echo "PASS go-$1-$2"; else echo "FAIL go-$1-$2: got [$got] want [$3]"; fi; }
-    gock $g readfile "3.24.1 <nil>"
-    gock $g cwd /tmp/cortex-test/gosrc
-    gock $g exe /tmp/cortex-test/$g
-    gock $g proc-exe /tmp/cortex-test/$g
-    gock $g stat ok
-    gock $g stat-missing ok
-    gock $g exec "go-exec-ok <nil>"
-    gock $g exec-custom-env "go-custom-env-ok <nil>"
-    gock $g exec-missing true
-    gock $g syscall-getcwd "/tmp/cortex-test/gosrc <nil>"   # the raw buffer ends in a NUL, taken out above
-    gock $g readdir "true <nil>"
-    gock $g glob true
-    gock $g cpu "$(nproc) go: $(go version | awk '{print $3}')"
-    gock $g goroutines true   // goroutines making calls of their own at the same time answer as the main one
+# and what they print is checked (gocheck.sh). gopacked gets no code in its file: its calls are
+# the runner's work (runner-*: both runs start it through the installed runner; sitetest.sh runs
+# it through the runner of this tree)
+if [ -x $T/gostatic ] && [ -f $T/gocheck.sh ]; then
+  for g in gostatic godyn gopacked; do
+    [ -x $T/$g ] || continue
+    p=go-$g; [ $g = gopacked ] && p=runner-go-gopacked
+    (cd $T/gosrc && $T/$g > $T/$g.out 2>&1)
+    sh $T/gocheck.sh $p /tmp/cortex-test/$g $T/$g.out
   done
 fi
 # ---- gcc inside -----------------------------------------------------------------------------------

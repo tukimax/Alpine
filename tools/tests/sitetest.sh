@@ -18,3 +18,17 @@ echo "--- through the installed runner:"
 "$T/t_site_packed" 2>&1 | grep -v '^site pid\|by number'
 echo "--- through the runner of this tree:"
 "$B/nest" "$B/libcortex-exec.so" "$B/t_site_packed" 2>&1 | grep -v '^site pid\|by number'
+
+# A static cgo Go program whose segments leave no room for the gosys code in its file (gobuild.sh:
+# gopacked, as agy is): the hook gives it none, and the runner puts the code in memory before the
+# program runs. A plain copy is started (nest makes one raw execve, so the hook is not asked to
+# prepare the file), and the file must stay what it was.
+if [ -x $T/gopacked ] && [ -f $T/gocheck.sh ]; then
+  cp $T/gopacked $T/gopacked.raw
+  before=$(md5sum $T/gopacked.raw | cut -c1-32)
+  (cd $T/gosrc && "$B/nest" "$B/libcortex-exec.so" "$B/gopacked.raw" > $T/gopacked.runner.out 2>&1)
+  echo "runner-go-gopacked: $(tr -d '\0' < $T/gopacked.runner.out | head -1 | cut -c1-80)"
+  sh $T/gocheck.sh runner-go-gopacked /tmp/cortex-test/gopacked.raw $T/gopacked.runner.out
+  after=$(md5sum $T/gopacked.raw | cut -c1-32)
+  if [ "$before" = "$after" ]; then echo "PASS runner-go-file-untouched"; else echo "FAIL runner-go-file-untouched: the runner changed the program's file"; fi
+fi
