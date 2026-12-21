@@ -6,7 +6,9 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <glob.h>
+#include <ftw.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -20,7 +22,25 @@ static void ck(const char *name, int ok, const char *detail) {
     printf("%s %s%s%s\n", ok ? "PASS" : "FAIL", name, ok ? "" : ": ", ok ? "" : detail ? detail : "");
     fails += !ok;
 }
+// Symbols musl does not export, only the hook does (weak, so a link without the hook still works)
+extern char *getwd(char *) __attribute__((weak));
+int scandirat(int, const char *, struct dirent ***, int (*)(const struct dirent *), int (*)(const struct dirent **, const struct dirent **)) __attribute__((weak));
 struct open_how { uint64_t flags, mode, resolve; };
+static int nftw_calls, nftw_paths_ok = 1, nftw_saw_dir;
+static int nftw_cb(const char *p, const struct stat *sb, int flag, struct FTW *t) {
+    (void)sb; (void)t;
+    nftw_calls++;
+    if (strncmp(p, "/tmp/cortex-test/tree", 21) != 0) nftw_paths_ok = 0;
+    if (flag == FTW_D && strcmp(p, "/tmp/cortex-test/tree") == 0) nftw_saw_dir = 1;
+    return 0;
+}
+static int ftw_calls, ftw_paths_ok = 1;
+static int ftw_cb(const char *p, const struct stat *sb, int flag) {
+    (void)sb; (void)flag;
+    ftw_calls++;
+    if (strncmp(p, "/tmp/cortex-test/tree", 21) != 0) ftw_paths_ok = 0;
+    return 0;
+}
 int main(void) {
     struct stat st;
     char buf[PATH_MAX];
@@ -133,6 +153,19 @@ int main(void) {
     for (size_t i = 0; all && i < g.gl_pathc; i++) if (strncmp(g.gl_pathv[i], "/etc/apk/", 9) != 0) all = 0;
     ck("glob-guest-paths", all, "glob() answers paths with the rootfs's own prefix, or found nothing");
     if (gr == 0) globfree(&g);
+    // remove(), nftw() and ftw(): the C library's own walks of the files, which did not map the
+    // paths of the rootfs (#113, #114)
+    mkdir("/tmp/cortex-test/tree", 0755); mkdir("/tmp/cortex-test/tree/sub", 0755);
+    fd = open("/tmp/cortex-test/tree/sub/f", O_WRONLY | O_CREAT | O_TRUNC, 0644); close(fd);
+    ck("remove-guest-file", remove("/tmp/cortex-test/tree/sub/f") == 0 && access("/tmp/cortex-test/tree/sub/f", F_OK) != 0, strerror(errno));
+    ck("remove-guest-dir", remove("/tmp/cortex-test/tree/sub") == 0 && access("/tmp/cortex-test/tree/sub", F_OK) != 0, strerror(errno));
+    nftw_calls = 0; nftw_paths_ok = 1;
+    int nr = nftw("/tmp/cortex-test/tree", nftw_cb, 8, 0);
+    ck("nftw-guest-paths", nr == 0 && nftw_calls >= 1 && nftw_paths_ok && nftw_saw_dir, "nftw() did not walk /tmp/cortex-test/tree with the paths asked for");
+    ftw_calls = 0; ftw_paths_ok = 1;
+    int fr = ftw("/tmp/cortex-test/tree", ftw_cb, 8);
+    ck("ftw-guest-paths", fr == 0 && ftw_calls >= 1 && ftw_paths_ok, "ftw() did not walk /tmp/cortex-test/tree with the paths asked for");
+    rmdir("/tmp/cortex-test/tree");
     // the working directory and real paths
     chdir("/etc");
     ck("getcwd", getcwd(buf, sizeof(buf)) != NULL && strcmp(buf, "/etc") == 0, buf);
@@ -145,6 +178,26 @@ int main(void) {
     // calls go on with the path, as Bun's and Zig's realpath() does, need it)
     printf("INFO proc-self-fd-link %s\n", buf);
     ck("realpath", realpath("/bin/sh", buf) != NULL && strcmp(buf, "/bin/busybox") == 0, buf);
+    // more of the C library's own file calls (upstream 1.30.9): get_current_dir_name(), getwd(),
+    // pathconf(), scandirat(), and a file call by number through syscall()
+    {
+        char *gc = get_current_dir_name();
+        ck("get-current-dir-name", gc && strcmp(gc, "/etc") == 0, gc ? gc : "NULL");
+        free(gc);
+        char w[PATH_MAX];
+        ck("getwd", getwd != NULL && chdir("/") == 0 && getwd(w) != NULL && strcmp(w, "/") == 0, getwd ? w : "not exported");
+        ck("pathconf-guest", pathconf("/etc/alpine-release", _PC_NAME_MAX) > 0, "pathconf() answered -1");
+        struct dirent **nl = NULL;
+        int n1 = scandirat ? scandirat(AT_FDCWD, "/etc/apk", &nl, NULL, alphasort) : -1;
+        ck("scandirat-guest", n1 > 0, "scandirat() found nothing in /etc/apk");
+        if (n1 > 0) { for (int i = 0; i < n1; i++) free(nl[i]); free(nl); }
+        int sfd = (int)syscall(SYS_openat, AT_FDCWD, "/etc/alpine-release", O_RDONLY | O_CLOEXEC, 0);
+        ck("syscall-openat-number", sfd >= 0, strerror(errno));
+        if (sfd >= 0) close(sfd);
+        struct stat sst;
+        ck("syscall-newfstatat-number", syscall(SYS_newfstatat, AT_FDCWD, "/etc/alpine-release", &sst, 0) == 0 && sst.st_size > 0, strerror(errno));
+    }
+    chdir("/etc");
     ck("realpath-dot", realpath(".", buf) != NULL && strcmp(buf, "/etc") == 0, buf);
     chdir("/"); ck("getcwd-root", getcwd(buf, sizeof(buf)) != NULL && strcmp(buf, "/") == 0, buf);
     struct statfs sfs; struct statvfs svs;

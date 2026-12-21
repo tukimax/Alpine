@@ -128,10 +128,14 @@ library reads, names `::1` `ip6-localhost` only, so their IPv6 answers used to
 depend on what a public DNS server said.)
 
 Processes are named after the program, not the loader: the hook sets `comm`
-from `--argv0` at startup, and `/proc/PID/cmdline` is presented without the
-loader's `--preload`/`--library-path` options — the name the program was
-started under (else the program's name) and its arguments are what `ps`,
-`top`, `pgrep -x`, `pidof` and a program reading its own arguments see.
+from `--argv0` at startup, and `/proc/PID/cmdline` is the program's own command
+line — the name the program was started under (else the program's name) and its
+arguments are what `ps`, `top`, `pgrep -x`, `pidof` and a program reading its
+own arguments see. The hook moves the program's arguments to the start of the
+kernel's argument area at startup (so every reader sees them, the program's own
+raw calls included); `CORTEX_NO_CMDLINE_REWRITE=1` leaves the loader's command
+line, and a program whose area the kernel does not hold as expected gets the
+loader's options taken out of `/proc/PID/cmdline` as it is read.
 
 Programs that make system calls of their own — those made with Bun (bun itself
 and the single files `bun build --compile` makes, opencode among them) and Rust
@@ -187,8 +191,15 @@ the root, as on any Linux system (make and node-gyp rely on it).
 `execve("/proc/self/exe")` starts the same program again, in dynamic, Go and
 static programs alike, and `/proc/PID/exe` of another program of the rootfs
 names that program, not the runner. A script without a shebang is run with
-`/bin/sh` by `execvp()` and `execvpe()`; `execve()` answers `ENOEXEC`, as the
-kernel does.
+`/bin/sh` by `execvp()`, `execvpe()` and `posix_spawnp()`; `execve()` and
+`posix_spawn()` answer `ENOEXEC`, as the kernel does. `remove()`, `nftw()` and
+`ftw()` walk the rootfs with the paths a program asked for, and so do the
+other file calls of the C library the hook maps (`glob()`, `scandirat()`,
+`pathconf()`, `getwd()`, ...) and the system calls by number through
+`syscall()`. A Go program whose code is too big for a branch to reach the code
+the hook adds to it (over 128 MB) gets it through an indirect jump; the code is
+looked for after any metadata at the start of the padding (section headers,
+`.comment`), which stays where it is.
 
 Before every session the rootfs links are rewritten to host-absolute targets
 (the hook's `readlink()` hides the prefix from guest programs). `/bin`,

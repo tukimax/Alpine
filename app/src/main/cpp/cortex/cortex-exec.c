@@ -336,11 +336,26 @@ static void load_elf(const char *path, uword pagesz, int check_interp, struct lo
     sc6(SYS_close, fd, 0, 0, 0, 0, 0);
 
     uword phdr_va = bias + eh.e_phoff;
+    int phdr_mapped = 0;
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         if (ph[i].p_type == PT_LOAD && eh.e_phoff >= ph[i].p_offset &&
             eh.e_phoff < ph[i].p_offset + ph[i].p_filesz) {
             phdr_va = bias + ph[i].p_vaddr + (eh.e_phoff - ph[i].p_offset);
+            phdr_mapped = 1;
             break;
+        }
+    }
+    if (!phdr_mapped) {
+        // A program whose ELF header and program headers lie in none of its segments (the test
+        // program of a code too big for a branch, far.ld): AT_PHDR and this runner's own look at
+        // the image get a copy of the table of their own
+        uword bytes = (uword)eh.e_phnum * sizeof(Elf_Phdr);
+        uword len = (bytes + pagesz - 1) & ~(pagesz - 1);
+        void *m = sys_mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m != MAP_FAILED) {
+            memcpy(m, ph, (size_t)bytes);
+            sc6(SYS_mprotect, (long)m, (long)len, PROT_READ, 0, 0, 0);
+            phdr_va = (uword)m;
         }
     }
     out->entry = bias + eh.e_entry;

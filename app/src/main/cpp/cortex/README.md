@@ -1,9 +1,11 @@
 # Cortex hook, musl/Alpine port (beta)
 
 Vendored from [ssfuisu/cortex](https://github.com/ssfuisu/cortex) at
-`v1.30.7` (`47190a58589dd6b774296a819ad738d71b2add84`), Apache-2.0. (The copy
-before was `v1.29.1`, `8f0c2c9408738c95c31bb5fcf73a4d419f15b054`, with parts of
-`v1.29.4`.) See `LICENSE` in this directory for the upstream license.
+`v1.30.11` (`c3d3f4a10c046fd6c834c772b97f7578b46a04a0`), Apache-2.0. (The
+copies before were `v1.29.1`, `8f0c2c9408738c95c31bb5fcf73a4d419f15b054`, with
+parts of `v1.29.4`, and `v1.30.7`,
+`47190a58589dd6b774296a819ad738d71b2add84`.) See `LICENSE` in this directory
+for the upstream license.
 
 The upstream library targets Ubuntu/glibc. This copy is built against musl and
 has small portability changes:
@@ -53,6 +55,13 @@ the desktop are not kept:
   `tools/build-cortex-musl.sh` checks against each other before every build;
 - `hook/termios.c` (`v1.29.2`): glibc 2.42 and newer ask the kernel for
   `TCGETS2`, which Android's SELinux refuses on a pty; musl asks `TCGETS`;
+- upstream's `glob()` (`v1.30.9`, `hook/fileops.c`): it hands the C library's
+  own `glob()` this library's `opendir()`, `stat()` and so on with
+  `GLOB_ALTDIRFUNC`, whose function pointers are in glibc's `glob_t`; musl's
+  `glob_t` has none of them. This port keeps its own `glob()` in
+  `hook/files.c`: it rewrites the pattern into the rootfs and takes the rootfs
+  path off the matches;
+- the desktop's Firefox settings (`v1.30.8`, `cortex-desktop.sh`);
 - the built-in table of network services (`v1.29.4`): the rootfs has
   `/etc/services`, which the hook reads for `getservbyname()` and
   `getaddrinfo()`, as it reads the rootfs's `/etc/hosts` and `/etc/protocols`
@@ -111,25 +120,36 @@ itself and the single files `bun build --compile` makes, opencode among them;
 Rust programs that use rustix). This port's first design changed the traps in
 the program's file (`brk #0x3e8`, answered by a SIGTRAP handler, with the
 `CORTEX_BUN` marker in the environment); it is replaced by upstream's
-(`v1.30.6`, `v1.30.7`, `hook/bun_syscalls.c`): in memory only, the `svc #0` of
+(`v1.30.6` to `v1.30.8`, `hook/bun_syscalls.c`): in memory only, the `svc #0` of
 the calls that take a path become branches to stubs that map the path, where
-they are is kept in an extended attribute of the file (`user.cortex.rawsvc`), and
-the program then sees the guest paths in `getcwd()`, `/proc/self/cwd` and the
-`/proc/self/fd/N` links. `CORTEX_RAW_PATHS=0` leaves every program as it is.
-A program that the first design had changed (a user's opencode: 328 traps in
-its file) is set right at its next start: the traps that were path calls are
-the stubs' sites again, the others get their `svc #0` back, and the file gets
-all of them back.
+they are is kept in an extended attribute of the file (`user.cortex.rawsvc`,
+site list "CRS2"), a library `dlopen()` loads later is prepared the same way
+(the native modules of Node and Bun), and the program then sees the guest paths
+in `getcwd()`, `/proc/self/cwd` and the `/proc/self/fd/N` links. A file the
+program makes through such a call is the user's (`fstat`, `newfstatat`, `statx`
+of the program's own code show it so: Bun refused its own `bun-node` directory
+as root's). `CORTEX_RAW_PATHS=0` leaves every program as it is. A program that
+the first design had changed (a user's opencode: 328 traps in its file) is set
+right at its next start: the traps that were path calls are the stubs' sites
+again, the others get their `svc #0` back, and the file gets all of them back
+(this port's own part of that file).
 
 **Kept from this port, beyond upstream**: the marker of a patched static
 program names the rootfs and the runner (`static_marker()`, the format the
-installed hook wrote), so a program is prepared again when either changes; and
-the room for the gosys code is taken only where its last 16 KB page ends before
-the next segment (`go_find_cave()`), so that a kernel with 16 KB pages never
-maps the two as one. Upstream, for a cgo binary linked by the system's linker
-(#101), also takes a room that ends before the 64 KB page the next segment lies
-in, when that segment does not start on a 16 KB page of its own; that second
-case is left out here.
+installed hook wrote), so a program is prepared again when either changes; the
+room for the gosys code is taken only where its last 16 KB page ends before the
+next segment (`go_find_cave()`), so that a kernel with 16 KB pages never maps
+the two as one (upstream, for a cgo binary linked by the system's linker, #101,
+also takes a room that ends before the 64 KB page the next segment lies in,
+when that segment does not start on a 16 KB page of its own: that second case
+is left out here); the far connection of a big Go program (#112) keeps this
+port's thunk (`mov x17, x30; bl entry; mov x30, x17; ...`), with the two loads
+of `Syscall6` and an indirect jump back in its far form; `real_exe_from_cmdline()`
+reads this port's command line (`--argv0 NAME -- PROGRAM`: the `--` that aligns
+the entry stack); and the hook's presentation of `/proc/PID/cmdline`
+(`hook/files.c`) stays as it was, as the fallback for a program whose argument
+area is not rewritten (below); `scandirat()` has a fallback of its own where
+musl does not export it (through the hook's `scandir()`).
 
 **Fixed on the way, by the checks below**:
 
@@ -178,7 +198,7 @@ Taken from upstream `v1.29.4` before this update (and in the merged text now):
   beyond upstream, for a copy made with `fcntl(F_DUPFD...)` in
   `hook/memfd_locks.c`: Python's `os.dup()` makes copies that way).
 
-## What came with the update (upstream `v1.29.2` to `v1.30.7`, engine side)
+## What came with the update to `v1.30.7` (engine side)
 
 The tree is upstream's text now, with the changes of all the releases in
 between; some of them this port had made on its own before (`getifaddrs()`,
@@ -217,6 +237,43 @@ are detected and given the gosys code (#101, #105), and the review of `v1.30.3`
 (`renameat2(RENAME_NOREPLACE)`, `lckpwdf`, inotify on a file that is not there
 yet, the DNS redirect table, `atfork`, the zstd setting call that called itself
 endlessly, the owner of the home folder).
+
+## What came with the update to `v1.30.11` (engine side)
+
+- `v1.30.8`: a library `dlopen()` loads later (Rolldown's native module, Node's
+  and Bun's `.node` modules) has the system calls of its own code mapped as the
+  program's are (#109); the owner a file made by a user's process shows through
+  those calls is the user's; `hook/bun_syscalls.c` looks through the code
+  segments one by one: a program with a hole between two of them (PHP, #110)
+  does not crash. 32-bit ARM (armeabi-v7a): the old system calls Android
+  refuses an app are made again as bionic makes them (`hook/syscalls.c`,
+  `hook/signals.c`); this app is arm64 only, the code is here unused.
+- `v1.30.9`: `remove()`, `nftw()` and `ftw()` of the C library walk the rootfs
+  with the paths asked for (Java's `File.delete()`, Gradle, #113; #114), and so
+  do `get_current_dir_name()`, `getwd()`, `pathconf()`, `scandirat()` and the
+  system calls by number through `syscall()` (`SYS_openat`, `SYS_newfstatat`,
+  ... the paths of their arguments are mapped, `hook/privileged.c`); a Go
+  program is also known by the build information in its data segment (a cgo
+  binary without the Go note, #112), and a Go program whose code is too big for
+  a branch to reach the added code (Antigravity, 330 MB) gets it through an
+  indirect jump: `adrp x16 / add x16 / br x16` at the call and the thunk far
+  away (#112). The runner of this tree also reads the program headers of a
+  program that keeps them in none of its segments.
+- `v1.30.10`: a program's command line in `/proc/PID/cmdline` is its own
+  (`sleep 300`), not the loader's: the hook moves the program's arguments to the
+  start of the kernel's argument area and clears the rest (#116; this port's
+  presentation of reads of that file stays as the fallback, and
+  `CORTEX_NO_CMDLINE_REWRITE=1` leaves the loader's); programs are named for
+  the name they were started as (#115: this port already did so); a file of the
+  app's storage that is neither a program nor a `#!` script answers ENOEXEC
+  for `execve()` and `posix_spawn()` as Linux does, and `posix_spawnp()` runs it
+  with `/bin/sh` (#117: the Alpine port answered ENOEXEC for `posix_spawnp()`
+  before).
+- `v1.30.11`: the room for the gosys code of a Go program is the first 64-byte
+  aligned zeros in the gap that hold it: ELF metadata at the start of the
+  padding (`.comment`, `.shstrtab`, section headers: Antigravity, #118) stays as
+  it is and the segment is made to reach over it (the undo restores the file
+  byte for byte).
 
 `tools/test-cortex-musl.sh` runs the checks with the installed hook and with
 this tree's, and prints the ones that changed.

@@ -125,13 +125,34 @@ fi
 # the runner's work (runner-*: both runs start it through the installed runner; sitetest.sh runs
 # it through the runner of this tree)
 if [ -x $T/gostatic ] && [ -f $T/gocheck.sh ]; then
-  for g in gostatic godyn gopacked; do
+  for g in gostatic godyn gopacked gometa; do
     [ -x $T/$g ] || continue
     p=go-$g; [ $g = gopacked ] && p=runner-go-gopacked
+    rm -f $T/$g.out
     (cd $T/gosrc && $T/$g > $T/$g.out 2>&1)
+    if [ $g = gometa ]; then
+      ck go-gometa-gosys-code "$(python3 -c "
+print(int(open('$T/gometa', 'rb').read().find(b'CXGOSYS1') >= 0))")" 1
+      # the metadata before the code is as it was (the segment was made to reach over it, #118)
+      ck go-gometa-metadata-kept "$(python3 -c "
+off, n = map(int, open('$T/gometa.gapmeta').read().split())
+d = open('$T/gometa', 'rb').read()
+print(int(all(d[off + i] == 0x41 + (i * 7) % 26 for i in range(n))))")" 1
+    fi
     sh $T/gocheck.sh $p /tmp/cortex-test/$g $T/$g.out
   done
 fi
+# a program too big for a branch to reach the added code (#112): the 150 MB program of far.S. The
+# hook patches it with the far connection (adrp x16 / add x16 / br x16 at the call); running it
+# takes the runner of this tree (sitetest.sh), the one the app has cannot load a program whose
+# program headers are in no segment yet
+for f in go-far go-far-meta; do
+  [ -x $T/$f ] || continue
+  $T/$f >/dev/null 2>&1
+  ck $f-connection "$(python3 -c "
+d = open('$T/$f', 'rb').read(); i = d.rfind(b'CXGOEND1')
+print((int.from_bytes(d[i+44:i+48], 'little') & 1) if i >= 0 else 0)")" 1
+done
 # ---- gcc inside -----------------------------------------------------------------------------------
 if command -v gcc >/dev/null; then
   printf 'int main(void){return 42;}\n' > $T/a.c

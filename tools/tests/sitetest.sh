@@ -32,3 +32,12 @@ if [ -x $T/gopacked ] && [ -f $T/gocheck.sh ]; then
   after=$(md5sum $T/gopacked.raw | cut -c1-32)
   if [ "$before" = "$after" ]; then echo "PASS runner-go-file-untouched"; else echo "FAIL runner-go-file-untouched: the runner changed the program's file"; fi
 fi
+
+# The 150 MB program of far.S (a code too big for a branch, #112), patched by the hook with the far
+# connection: this runner loads it (its program headers are in no segment of its own) and the
+# code it runs sees the rootfs
+for f in go-far go-far-meta; do
+  [ -x $B/$f ] || continue
+  out=$(cd /tmp/cortex-test && "$B/nest" "$B/libcortex-exec.so" "$B/$f" 2>&1)
+  if printf '%s' "$out" | grep -q '3\.24\.'; then echo "PASS runner-$f-sees-rootfs"; else echo "FAIL runner-$f-sees-rootfs: got [$(printf '%s' "$out" | head -1)]"; fi
+done

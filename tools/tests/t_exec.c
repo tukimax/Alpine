@@ -59,9 +59,12 @@ int main(int argc, char **argv) {
     fd = open("/tmp/cortex-test/p2/noshebang", O_WRONLY | O_CREAT | O_TRUNC, 0755);
     write(fd, "printf 'noshebang-ok\\n'\nexit 3\n", sizeof("printf 'noshebang-ok\\n'\nexit 3\n") - 1); close(fd);
     r = run_wait("noshebang", (char *[]){(char *)"noshebang", NULL}, env, 1);
-    // (posix_spawn() answers the kernel's ENOEXEC for it: the error is the caller's, as this port's
-    // exec code does; shells then run it as a script themselves)
-    ck("spawnp-script-without-shebang-is-enoexec", r == -1000 - ENOEXEC, "posix_spawnp() of a \"#!\"-less script did not answer ENOEXEC");
+    // posix_spawnp() runs it with /bin/sh as glibc does (#117); posix_spawn(), without the search,
+    // answers the kernel's ENOEXEC (the caller's error)
+    ck("spawnp-script-without-shebang-runs-sh", r == 3, "posix_spawnp() did not run the \"#!\"-less script with /bin/sh");
+    int sp = posix_spawn(&pid, "/tmp/cortex-test/p2/noshebang", NULL, NULL, (char *[]){(char *)"noshebang", NULL}, env);
+    if (sp == 0) { waitpid(pid, &st, 0); }
+    ck("spawn-script-without-shebang-is-enoexec", sp == ENOEXEC, "posix_spawn() of a \"#!\"-less script did not answer ENOEXEC");
     setenv("PATH", ":/nonexistent", 1); // an empty entry: the working directory, where the script is
     pid = fork();
     if (pid == 0) { char *a[] = {(char *)"noshebang", NULL}; execvpe("noshebang", a, env); _exit(99); }

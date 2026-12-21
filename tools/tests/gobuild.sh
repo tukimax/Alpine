@@ -12,6 +12,7 @@ if command -v gcc >/dev/null 2>&1; then
 fi
 file /tmp/cortex-test/gostatic | sed 's/, BuildID.*//' | cut -c1-120
 file /tmp/cortex-test/godyn | sed 's/, BuildID.*//' | cut -c1-120
+cp /tmp/cortex-test/gostatic /tmp/cortex-test/gometa 2>/dev/null && python3 /tmp/cortex-test/gapmeta.py /tmp/cortex-test/gometa >/dev/null 2>&1
 echo "--- static:"; /tmp/cortex-test/gostatic; echo "rc=$?"
 echo "--- cgo (dynamic):"; /tmp/cortex-test/godyn; echo "rc=$?"
 echo "--- static again:"; /tmp/cortex-test/gostatic | md5sum | cut -c1-12

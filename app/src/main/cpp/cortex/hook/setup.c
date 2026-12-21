@@ -141,46 +141,51 @@ static int is_proc_self_exe(const char *path) {
     return 0;
 }
 
+// Where the program is, from the command line the loader was given ("ld.so ... --argv0 NAME --
+// PROGRAM ..." names it after the "--"; started as "ld.so PROGRAM ..." it is the first word), for
+// the programs that were not given it in CORTEX_REAL_EXE. Has to run before the command line is
+// presented as the program's own (cortex_present_cmdline). The kernel's own command line is read:
+// what a program reads from /proc is presented by the hook (files.c).
+static void real_exe_from_cmdline(void) {
+    if (g_real_exe[0] != '\0') return;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/cmdline", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return;
+    char cmdline[8192];
+    ssize_t n = (ssize_t)syscall(SYS_read, fd, cmdline, sizeof(cmdline) - 1);
+    syscall(SYS_close, fd);
+    if (n <= 0) return;
+    cmdline[n] = '\0';
+    char *args[64] = {0};
+    int ac = 0;
+    char *p = cmdline;
+    while (p < cmdline + n && ac < 64) {
+        args[ac++] = p;
+        p += strlen(p) + 1;
+    }
+    for (int i = 0; i < ac; i++) {
+        if (strcmp(args[i], "--argv0") == 0 && i + 2 < ac) {
+            // The argv0 name is args[i + 1] and the program follows it, after the "--" that keeps
+            // the program's entry stack 16-byte aligned.
+            const char *exe = args[i + 2];
+            if (strcmp(exe, "--") == 0 && i + 3 < ac) exe = args[i + 3];
+            strncpy(g_real_exe, exe, sizeof(g_real_exe) - 1);
+            g_real_exe[sizeof(g_real_exe) - 1] = '\0';
+            break;
+        }
+    }
+    if (g_real_exe[0] == '\0' && ac > 0 && args[0] && args[0][0] != '\0') {
+        strncpy(g_real_exe, args[0], sizeof(g_real_exe) - 1);
+        g_real_exe[sizeof(g_real_exe) - 1] = '\0';
+    }
+}
+
 static ssize_t handle_proc_self_exe(char *buf, size_t bufsiz) {
     if (!buf || bufsiz == 0) {
         errno = EINVAL;
         return -1;
     }
     init_cortex_hook();
-    if (g_real_exe[0] == '\0') {
-        // The kernel's own command line (the one a program reads from /proc is presented: files.c)
-        int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/cmdline", O_RDONLY | O_CLOEXEC, 0);
-        if (fd >= 0) {
-            char cmdline[8192];
-            ssize_t n = (ssize_t)syscall(SYS_read, fd, cmdline, sizeof(cmdline) - 1);
-            syscall(SYS_close, fd);
-            if (n > 0) {
-                cmdline[n] = '\0';
-                char *args[64] = {0};
-                int ac = 0;
-                char *p = cmdline;
-                while (p < cmdline + n && ac < 64) {
-                    args[ac++] = p;
-                    p += strlen(p) + 1;
-                }
-                for (int i = 0; i < ac; i++) {
-                    if (strcmp(args[i], "--argv0") == 0 && i + 2 < ac) {
-                        // The argv0 name is args[i + 1] and the program follows it, after
-                        // the "--" that keeps the program's entry stack 16-byte aligned.
-                        const char *exe = args[i + 2];
-                        if (strcmp(exe, "--") == 0 && i + 3 < ac) exe = args[i + 3];
-                        strncpy(g_real_exe, exe, sizeof(g_real_exe) - 1);
-                        g_real_exe[sizeof(g_real_exe) - 1] = '\0';
-                        break;
-                    }
-                }
-                if (g_real_exe[0] == '\0' && ac > 0 && args[0] && args[0][0] != '\0') {
-                    strncpy(g_real_exe, args[0], sizeof(g_real_exe) - 1);
-                    g_real_exe[sizeof(g_real_exe) - 1] = '\0';
-                }
-            }
-        }
-    }
+    real_exe_from_cmdline();
 
     if (g_real_exe[0] != '\0') {
         char stripped[PATH_MAX];
@@ -226,6 +231,90 @@ static int is_ldso_name(const char *path) {
     b = b ? b + 1 : path;
     return strncmp(b, "ld-linux", 8) == 0 || strncmp(b, "ld-2.", 5) == 0 ||
            strncmp(b, "ld-musl", 7) == 0 || strncmp(b, "libc.musl-", 10) == 0;
+}
+
+// How many bytes /proc/self/cmdline holds: the argument area the kernel reports for this process.
+// -1 when it cannot be read.
+static ssize_t proc_self_cmdline_length(void) {
+    int fd = (int)cortex_libc_syscall(SYS_openat, AT_FDCWD, "/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char chunk[8192];
+    ssize_t total = 0;
+    for (;;) {
+        ssize_t k = (ssize_t)cortex_libc_syscall(SYS_read, fd, chunk, sizeof(chunk));
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) {
+            if (k < 0) total = -1;
+            break;
+        }
+        total += k;
+    }
+    cortex_libc_syscall(SYS_close, fd);
+    return total;
+}
+
+// The command line of a program the loader runs is the loader's: "ld-musl-aarch64.so.1 --preload
+// HOOK --library-path DIRS --argv0 sleep -- /bin/sleep 300". Every dynamic program looked like the
+// loader to what reads /proc/PID/cmdline (pidof and killall5 match the name in it, ps -o args and
+// top show it, init scripts look for their daemon in it) (#116). The kernel keeps the strings the
+// program was started with in one area of the stack and reads it back for cmdline, so the program's
+// own arguments are moved to the start of that area and the rest of it is cleared: it reads
+// "sleep\0300\0" and then NULs, as a program that sets its own title leaves it. The pointers that
+// held the old strings are the ones in argv and program_invocation_name; both are set to the new
+// ones. CORTEX_NO_CMDLINE_REWRITE=1 leaves the command line as the loader got it. (What a program
+// reads from /proc/PID/cmdline is presented by the hook as well, files.c: that is what programs
+// whose command line was not rewritten, or whose area the kernel does not hold as expected, get.)
+//
+// The area is the end of the stack's strings: it ends where the environment starts (the kernel puts
+// the environment strings right after the arguments), and it is as long as cmdline is. It is only
+// touched when everything fits: it begins with the loader, argv's strings are in it in order and the
+// last one ends it.
+__attribute__((constructor(106))) static void cortex_present_cmdline(int argc, char **argv, char **envp) {
+    if (argc < 1 || !argv || !argv[0] || !envp || !envp[0]) return;
+    const char *off = cortex_libc_getenv("CORTEX_NO_CMDLINE_REWRITE");
+    if (off && off[0] != '\0' && off[0] != '0') return;
+    char *area_end = envp[0];
+    ssize_t len = proc_self_cmdline_length();
+    if (len < 2 || len > (4 << 20) || area_end[-1] != '\0') return;
+    char *area = area_end - len;
+    // the program's own strings are in the area, after something (the loader's)
+    if (argv[0] <= area || argv[0] >= area_end) return;
+    // ... in order, one after the other, and the last one ends it
+    char *prev_end = argv[0];
+    for (int i = 0; i < argc; i++) {
+        char *a = argv[i];
+        if (!a || a < prev_end || a >= area_end) return;
+        prev_end = a + strlen(a) + 1;
+        if (prev_end > area_end) return;
+    }
+    if (prev_end != area_end || argv[argc] != NULL) return;
+    // what is in front is the loader's name and options; with none (a program the kernel started
+    // itself) there is nothing to present
+    if (!is_ldso_name(area) || strlen(area) + 1 > (size_t)(argv[0] - area)) return;
+
+    // where the program is, while the command line still says so (the loader is in it)
+    real_exe_from_cmdline();
+
+    char *old_name = program_invocation_name;
+    size_t short_off = 0;
+    if (old_name && program_invocation_short_name >= old_name && program_invocation_short_name <= old_name + strlen(old_name)) {
+        short_off = (size_t)(program_invocation_short_name - old_name);
+    }
+    char *new_name = NULL;
+    char *dst = area;
+    for (int i = 0; i < argc; i++) {
+        char *src = argv[i];
+        size_t l = strlen(src) + 1;
+        memmove(dst, src, l); // dst is never past src, and the strings after src are still where they were
+        if (src == old_name) new_name = dst;
+        argv[i] = dst;
+        dst += l;
+    }
+    memset(dst, 0, (size_t)(area_end - dst));
+    if (new_name) {
+        program_invocation_name = new_name;
+        program_invocation_short_name = new_name + short_off;
+    }
 }
 
 // /proc/PID/exe of another program of Cortex's (#108). Every one is started through the runner

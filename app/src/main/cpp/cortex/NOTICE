@@ -2,7 +2,7 @@ This product includes software from Cortex Terminal
 (https://github.com/ssfuisu/cortex), Copyright the Cortex contributors,
 licensed under the Apache License, Version 2.0.
 
-The vendored copy is at upstream tag v1.30.7
-(47190a58589dd6b774296a819ad738d71b2add84) and has been modified for musl and
+The vendored copy is at upstream tag v1.30.11
+(c3d3f4a10c046fd6c834c772b97f7578b46a04a0) and has been modified for musl and
 Alpine Linux; see README.md in this directory for the list of changes.
 The full Apache License 2.0 text is in LICENSE.

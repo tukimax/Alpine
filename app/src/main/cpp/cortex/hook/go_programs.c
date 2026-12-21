@@ -26,6 +26,7 @@
 #ifdef CORTEX_HAVE_GOSYS
 
 #define GO_MAX_PH 32
+#define GO_MAX_PADDING 0x40000 // how much of the file between two segments is looked at for room for the code
 #define GO_PF_X 1u
 #define GO_PF_W 2u
 #define GO_ET_EXEC 2
@@ -71,6 +72,9 @@ static const uint32_t k_go_syscall6[7] = {
     0xf94007e8u, 0xf9400be0u, 0xf9400fe1u, 0xf94013e2u, 0xf94017e3u, 0xf9401be4u, 0xf9401fe5u,
 };
 #define GO_SVC 0xd4000001u
+#define GO_BR_X16 0xd61f0200u
+#define GO_LDR_X4 0xf9401be4u // ldr x4, [sp, #48]
+#define GO_LDR_X5 0xf9401fe5u // ldr x5, [sp, #56]
 #define GO_CMN_X0_4095 0xb13ffc1fu
 
 // Where Syscall6 makes its call: the file offset of the instruction after the seven loads (the
@@ -92,8 +96,13 @@ static int64_t go_find_syscall6(int fd, const struct go_ph *ph, int n, int *foun
             for (ssize_t o = 0; o + 36 <= got; o += 4) {
                 if (rd32(buf + o) != k_go_syscall6[0]) continue;
                 int same = 1;
-                for (int k = 1; k < 7 && same; k++) same = rd32(buf + o + 4 * k) == k_go_syscall6[k];
+                for (int k = 1; k < 5 && same; k++) same = rd32(buf + o + 4 * k) == k_go_syscall6[k];
                 if (!same || rd32(buf + o + 32) != GO_CMN_X0_4095) continue;
+                // The last two loads, or what a program too big for a branch has instead (go_connect)
+                int plain = rd32(buf + o + 20) == k_go_syscall6[5] && rd32(buf + o + 24) == k_go_syscall6[6];
+                int far = (rd32(buf + o + 20) & 0x9f00001fu) == 0x90000010u && (rd32(buf + o + 24) & 0xffc003ffu) == 0x91000210u &&
+                          rd32(buf + o + 28) == GO_BR_X16;
+                if (!plain && !far) continue;
                 if (*found == 0) first = (int64_t)(ph[i].offset + pos + (uint64_t)o + 28);
                 (*found)++;
             }
@@ -227,20 +236,56 @@ static int go_open_for_write(int fd, const struct stat *st, const char *path, in
     return wfd; // ETXTBSY: the program is running right now, patched at its next start
 }
 
+// What connects the call site to the code. Near: the "svc #0" becomes a branch to the thunk, which
+// calls the code and branches back (each within the 128 MB a branch reaches). Far: a program of
+// 300 MB (Antigravity, #112) has its code further from the call than that. Then the three
+// instructions up to and including the "svc" (ldr x4, ldr x5, svc: Syscall6's last two loads)
+// become "adrp x16 / add x16 / br x16" to the thunk (the page of it has a reach of 4 GB), which
+// makes those two loads itself and goes back to the instruction after the call in the same way.
+// x16 is the register Go and the linker keep for such jumps, and a call of the C library's does
+// not need it.
+struct go_conn {
+    int far;
+    uint32_t site[3];      // the words at the call site - 8, - 4 and itself (near: the last only)
+    uint32_t to_entry;     // the thunk's "bl" of the code
+    uint32_t back[3];      // the thunk's way back (near: the first only)
+};
+
+static uint32_t go_adrp(uint32_t rd, uint64_t pc, uint64_t target, int *ok) {
+    int64_t pages = (int64_t)(target >> 12) - (int64_t)(pc >> 12);
+    if (pages >= (1LL << 20) || pages < -(1LL << 20)) {
+        *ok = 0;
+        return 0;
+    }
+    return 0x90000000u | ((uint32_t)(pages & 3) << 29) | ((uint32_t)((pages >> 2) & 0x7ffff) << 5) | rd;
+}
+
 // The bytes of the added code for a given place: the code with its header (the strings, and where
 // the scratch memory is), the instructions that connect the call site to it, and the trailer that
 // says what was changed to put it there.
 static void go_build_image(unsigned char *img, const struct gosys_hdr *strings, uint64_t cave_v, uint64_t scratch_v,
-                           uint32_t to_entry, uint32_t back, const struct gosys_trailer *info) {
+                           const struct go_conn *cn, const struct gosys_trailer *info) {
     memcpy(img, gosys_blob, GOSYS_BLOB_SIZE);
     struct gosys_hdr h = *strings;
     h.scratch_rel = (int64_t)scratch_v - (int64_t)cave_v;
     memcpy(img, &h, sizeof(h));
     unsigned char *th = img + GOSYS_THUNKS_OFF;
-    wr32(th + 0, 0xaa1e03f1u); // mov  x17, x30  (the wrapper's x30, for the thunk's tail)
-    wr32(th + 4, to_entry);    // bl   entry
-    wr32(th + 8, 0xaa1103feu); // mov  x30, x17
-    wr32(th + 12, back);       // b    <the instruction after the call>
+    if (!cn->far) {
+        wr32(th + 0, 0xaa1e03f1u);  // mov  x17, x30  (the wrapper's x30, for the thunk's tail)
+        wr32(th + 4, cn->to_entry); // bl   entry
+        wr32(th + 8, 0xaa1103feu);  // mov  x30, x17
+        wr32(th + 12, cn->back[0]); // b    <the instruction after the call>
+    } else {
+        wr32(th + 0, 0xd50324dfu);  // bti  jc            (reached by a "br")
+        wr32(th + 4, GO_LDR_X4);    // the two loads the call site no longer makes
+        wr32(th + 8, GO_LDR_X5);
+        wr32(th + 12, 0xaa1e03f1u); // mov  x17, x30
+        wr32(th + 16, cn->to_entry); // bl  entry
+        wr32(th + 20, 0xaa1103feu); // mov  x30, x17
+        wr32(th + 24, cn->back[0]); // adrp x16, <the page of the instruction after the call>
+        wr32(th + 28, cn->back[1]); // add  x16, x16, #<its place in the page>
+        wr32(th + 32, cn->back[2]); // br   x16
+    }
     struct gosys_trailer t;
     memcpy(&t, img + GOSYS_BLOB_SIZE - sizeof(t), sizeof(t));
     t.version = GOSYS_VERSION;
@@ -251,6 +296,7 @@ static void go_build_image(unsigned char *img, const struct gosys_hdr *strings, 
     t.text_index = info->text_index;
     t.rw_index = info->rw_index;
     t.site_file_off = info->site_file_off;
+    t.reserved = info->reserved; // 1: a far connection (go_connect)
     memcpy(img + GOSYS_BLOB_SIZE - sizeof(t), &t, sizeof(t));
 }
 
@@ -271,8 +317,17 @@ static uint32_t go_blob_fingerprint(void) {
 static int go_undo(int wfd, struct go_ph *ph, int cave_seg, const struct gosys_trailer *tr, int64_t site_off) {
     uint64_t cave_off = ph[cave_seg].offset + ph[cave_seg].filesz - tr->total_size;
     unsigned char word[4];
-    wr32(word, GO_SVC);
-    if (go_pwrite_all(wfd, word, 4, (uint64_t)site_off) != 0) return -1;
+    if (tr->reserved & 1u) {
+        // A far connection took the two loads before the call as well
+        unsigned char three[12];
+        wr32(three, GO_LDR_X4);
+        wr32(three + 4, GO_LDR_X5);
+        wr32(three + 8, GO_SVC);
+        if (go_pwrite_all(wfd, three, 12, (uint64_t)site_off - 8) != 0) return -1;
+    } else {
+        wr32(word, GO_SVC);
+        if (go_pwrite_all(wfd, word, 4, (uint64_t)site_off) != 0) return -1;
+    }
     unsigned char sz[16];
     go_wr64(sz, tr->text_orig_filesz);
     go_wr64(sz + 8, tr->text_orig_filesz);
@@ -299,14 +354,38 @@ static int go_disabled(void) {
     return v && v[0] != '\0' && strcmp(v, "0") != 0;
 }
 
-// The three branches that connect the call site and the code: site -> thunk, thunk -> entry (bl),
-// thunk -> the instruction after the site. 0 when one of them is too far.
-static int go_branches(uint64_t cave_v, uint64_t site_v, uint32_t *to_thunk, uint32_t *to_entry, uint32_t *back) {
+// The connection for the code at cave_v and a call at site_v; 0 when there is none (a file of 4 GB)
+static int go_connect(uint64_t cave_v, uint64_t site_v, struct go_conn *c) {
+    memset(c, 0, sizeof(*c));
     uint64_t thunk_v = cave_v + GOSYS_THUNKS_OFF;
-    *to_thunk = go_branch(0x14000000u, (int64_t)thunk_v - (int64_t)site_v);
-    *to_entry = go_branch(0x94000000u, (int64_t)(cave_v + GOSYS_ENTRY_OFF) - (int64_t)(thunk_v + 4));
-    *back = go_branch(0x14000000u, (int64_t)(site_v + 4) - (int64_t)(thunk_v + 12));
-    return *to_thunk && *to_entry && *back;
+    c->site[2] = go_branch(0x14000000u, (int64_t)thunk_v - (int64_t)site_v);
+    c->to_entry = go_branch(0x94000000u, (int64_t)(cave_v + GOSYS_ENTRY_OFF) - (int64_t)(thunk_v + 4));
+    c->back[0] = go_branch(0x14000000u, (int64_t)(site_v + 4) - (int64_t)(thunk_v + 12));
+    if (c->site[2] && c->to_entry && c->back[0]) return 1;
+    memset(c, 0, sizeof(*c));
+    int ok = 1;
+    c->far = 1;
+    c->site[0] = go_adrp(16, site_v - 8, thunk_v, &ok);
+    c->site[1] = 0x91000210u | ((uint32_t)(thunk_v & 0xfff) << 10); // add x16, x16, #lo12
+    c->site[2] = GO_BR_X16;
+    c->to_entry = go_branch(0x94000000u, (int64_t)(cave_v + GOSYS_ENTRY_OFF) - (int64_t)(thunk_v + 16));
+    c->back[0] = go_adrp(16, thunk_v + 24, site_v + 4, &ok);
+    c->back[1] = 0x91000210u | ((uint32_t)((site_v + 4) & 0xfff) << 10);
+    c->back[2] = GO_BR_X16;
+    return ok && c->to_entry ? 2 : 0;
+}
+
+// The call site's new instructions: the branch, or the three of a far connection
+static int go_write_site(int wfd, const struct go_conn *cn, uint64_t site_off) {
+    unsigned char w[12];
+    if (!cn->far) {
+        wr32(w, cn->site[2]);
+        return go_pwrite_all(wfd, w, 4, site_off);
+    }
+    wr32(w, cn->site[0]);
+    wr32(w + 4, cn->site[1]);
+    wr32(w + 8, cn->site[2]);
+    return go_pwrite_all(wfd, w, 12, site_off - 8);
 }
 
 // Adds the code to the program, or brings it up to date. Returns 1 when it changed the file, 0 when
@@ -395,18 +474,24 @@ static int prepare_go_program(int fd, const char *path, const struct stat *st) {
         uint64_t cave_off = ph[cave_seg].offset + ph[cave_seg].filesz - tr.total_size;
         uint64_t cave_v = ph[cave_seg].vaddr + (cave_off - ph[cave_seg].offset);
         int same = 0, site_ok = 0;
-        uint32_t to_thunk = 0, to_entry = 0, back = 0;
+        struct go_conn cn;
+        memset(&cn, 0, sizeof(cn));
         // Is it what would be put there now? (the code of an older Cortex differs)
         if (tr.total_size == GOSYS_BLOB_SIZE && tr.rw_index < (uint32_t)n && ph[tr.rw_index].type == 1 &&
-            go_branches(cave_v, site_v, &to_thunk, &to_entry, &back)) {
+            go_connect(cave_v, site_v, &cn) && cn.far == (int)(tr.reserved & 1u)) {
             uint64_t scratch_v = go_align_up(ph[tr.rw_index].vaddr + tr.rw_orig_memsz, 64);
-            go_build_image(img, &strings, cave_v, scratch_v, to_entry, back, &tr);
+            go_build_image(img, &strings, cave_v, scratch_v, &cn, &tr);
             same = pread(fd, have, GOSYS_BLOB_SIZE, (off_t)cave_off) == (ssize_t)GOSYS_BLOB_SIZE &&
                    memcmp(have, img, GOSYS_BLOB_SIZE) == 0 &&
                    ph[tr.rw_index].memsz == scratch_v - ph[tr.rw_index].vaddr + GOSYS_SCRATCH_SIZE;
         }
-        unsigned char cur[4];
-        site_ok = same && pread(fd, cur, 4, (off_t)site_off) == 4 && rd32(cur) == to_thunk;
+        unsigned char cur[12];
+        if (same) {
+            size_t from = cn.far ? 0 : 2; // the words of cn.site that matter
+            size_t len = (3 - from) * 4;
+            site_ok = pread(fd, cur, len, (off_t)site_off - (off_t)(2 - from) * 4) == (ssize_t)len;
+            for (size_t k = from; site_ok && k < 3; k++) site_ok = rd32(cur + (k - from) * 4) == cn.site[k];
+        }
         if (same && site_ok) goto done;
 
         wfd = go_open_for_write(fd, st, path, &made_writable);
@@ -416,8 +501,7 @@ static int prepare_go_program(int fd, const char *path, const struct stat *st) {
         }
         if (same) {
             // The code is there, only the branch is not (a patch that was cut short)
-            wr32(word, to_thunk);
-            rc = go_pwrite_all(wfd, word, 4, (uint64_t)site_off);
+            rc = go_write_site(wfd, &cn, (uint64_t)site_off);
             changed = rc == 0;
             goto done;
         }
@@ -441,8 +525,9 @@ static int prepare_go_program(int fd, const char *path, const struct stat *st) {
     uint64_t cave_v = 0, cave_off = 0;
     go_find_cave(fd, ph, order, nl, st, GOSYS_BLOB_SIZE, &text, &cave_v, &cave_off);
     int rw = order[nl - 1];
-    uint32_t to_thunk = 0, to_entry = 0, back = 0;
-    if (text < 0 || !(ph[rw].flags & GO_PF_W) || rw == text || !go_branches(cave_v, site_v, &to_thunk, &to_entry, &back)) goto done;
+    struct go_conn cn;
+    memset(&cn, 0, sizeof(cn));
+    if (text < 0 || !(ph[rw].flags & GO_PF_W) || rw == text || !go_connect(cave_v, site_v, &cn)) goto done;
 
     uint64_t scratch_v = go_align_up(ph[rw].vaddr + ph[rw].memsz, 64);
     struct gosys_trailer info;
@@ -453,7 +538,8 @@ static int prepare_go_program(int fd, const char *path, const struct stat *st) {
     info.text_index = (uint32_t)text;
     info.rw_index = (uint32_t)rw;
     info.site_file_off = (uint64_t)site_off;
-    go_build_image(img, &strings, cave_v, scratch_v, to_entry, back, &info);
+    info.reserved = cn.far ? 1u : 0u;
+    go_build_image(img, &strings, cave_v, scratch_v, &cn, &info);
 
     wfd = go_open_for_write(fd, st, path, &made_writable);
     if (wfd < 0) {
@@ -473,10 +559,7 @@ static int prepare_go_program(int fd, const char *path, const struct stat *st) {
         wr32(word, ph[text].flags | GO_PF_X);
         rc = go_pwrite_all(wfd, word, 4, ph[text].pos + 4);
     }
-    if (rc == 0) {
-        wr32(word, to_thunk);
-        rc = go_pwrite_all(wfd, word, 4, (uint64_t)site_off);
-    }
+    if (rc == 0) rc = go_write_site(wfd, &cn, (uint64_t)site_off);
     changed = rc == 0;
 
 done:
@@ -606,10 +689,14 @@ static int rust_find_sites(int fd, const struct go_ph *ph, int n, struct rust_si
     return found;
 }
 
-// The end of a segment that is followed by zero padding large enough for the added code: the
-// segment's index (an entry of `order`), and the cave's vaddr and file offset. The cave's last
-// 16 KB page must end before the next segment, so that on a 16 KB-page kernel the loader's page
-// mapping never shares it with the segment after it.
+// Room for `total` bytes of added code between two segments: the first 64-byte aligned place in the
+// zeros after the end of a segment that holds it, with its last 16 KB page ending before the next
+// segment (on a 16 KB-page kernel the loader's page mapping must never share it with the segment
+// after it). The padding need not begin where the segment ends: a program linked with its section
+// headers, its .comment and .shstrtab between two segments (Antigravity: 4.5 KB of them before
+// 14 KB of zeros, #118) has the code after them, in the first zeros that hold it; the segment is
+// made to reach the end of the code, those bytes unchanged. Returns the segment's index (an entry
+// of `order`) and the cave's vaddr and file offset; 0 when there is no room.
 static int go_find_cave(int fd, const struct go_ph *ph, const int *order, int nl,
                         const struct stat *st, uint64_t total,
                         int *out_text, uint64_t *out_v, uint64_t *out_off) {
@@ -618,24 +705,46 @@ static int go_find_cave(int fd, const struct go_ph *ph, const int *order, int nl
             const struct go_ph *s = &ph[order[k]], *nx = &ph[order[k + 1]];
             if (pass == 0 ? !(s->flags & GO_PF_X) : (s->flags & GO_PF_W)) continue;
             if (s->memsz != s->filesz || s->filesz == 0) continue;
-            uint64_t v = go_align_up(s->vaddr + s->filesz, 64);
-            uint64_t off = s->offset + (v - s->vaddr);
-            // (upstream 1.30.7, for cgo: #101, has two cases here, with 64 KB for a next segment that
-            // does not start a page of its own; this one rule is the same for a 16 KB-page kernel)
-            if (go_align_up(v + total, 0x4000) > nx->vaddr) continue;
-            if (off + total > nx->offset || off + total > (uint64_t)st->st_size) continue;
-            // Only padding may be written over
-            uint64_t pad_from = s->offset + s->filesz, pad_len = off + total - pad_from;
-            unsigned char *pad = (unsigned char *)malloc(pad_len);
+            // The room is what is left of the file up to the next segment (a part of it, for a
+            // file with a long stretch of other things between the two)
+            uint64_t pad_from = s->offset + s->filesz;
+            uint64_t room_end = nx->offset < (uint64_t)st->st_size ? nx->offset : (uint64_t)st->st_size;
+            if (room_end < pad_from + total) continue;
+            if (room_end - pad_from > GO_MAX_PADDING) room_end = pad_from + GO_MAX_PADDING;
+            uint64_t room = room_end - pad_from;
+            unsigned char *pad = (unsigned char *)malloc(room);
             if (!pad) continue;
-            int zero = pread(fd, pad, pad_len, (off_t)pad_from) == (ssize_t)pad_len;
-            for (uint64_t i = 0; zero && i < pad_len; i++) zero = pad[i] == 0;
+            if (pread(fd, pad, room, (off_t)pad_from) != (ssize_t)room) {
+                free(pad);
+                continue;
+            }
+            uint64_t v = go_align_up(s->vaddr + s->filesz, 64);
+            for (;;) {
+                uint64_t off = s->offset + (v - s->vaddr);
+                if (off + total > room_end) break;
+                // (upstream 1.30.11 has a second rule for a next segment that does not start a
+                // 64 KB page of its own, the system's linker for cgo, #101; this port keeps the
+                // one rule, for a 16 KB-page kernel)
+                if (go_align_up(v + total, 0x4000) > nx->vaddr) break; // a place further on is no nearer
+                // Only zeros may be written over; if there is another byte, the next place is the
+                // first one after the last of them
+                uint64_t from = off - pad_from, used = 0;
+                for (uint64_t i = total; i > 0; i--) {
+                    if (pad[from + i - 1] != 0) {
+                        used = i;
+                        break;
+                    }
+                }
+                if (used == 0) {
+                    free(pad);
+                    *out_text = order[k];
+                    *out_v = v;
+                    *out_off = off;
+                    return 1;
+                }
+                v += go_align_up(used, 64);
+            }
             free(pad);
-            if (!zero) continue;
-            *out_text = order[k];
-            *out_v = v;
-            *out_off = off;
-            return 1;
         }
     }
     return 0;

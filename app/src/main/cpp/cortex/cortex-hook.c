@@ -43,6 +43,7 @@
 #include <sys/xattr.h>
 #include <fnmatch.h>
 #include <glob.h>
+#include <ftw.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/sysmacros.h>

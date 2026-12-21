@@ -787,6 +787,10 @@ static int give_dir_owner_rights(int dirfd, const char *name) {
 
 // For the calls that were refused (EACCES): whether the directory of `name` was repaired, so that the call
 // can be made again. errno stays what the call left when it was not.
+#if defined(__aarch64__)
+static void cortex_raw_syscalls_after_dlopen(void); // bun_syscalls.c
+#endif
+
 static int refused_in_repaired_dir(int dirfd, const char *name) {
     if (errno != EACCES) return 0;
     int saved = errno;
@@ -829,6 +833,10 @@ void *dlopen(const char *filename, int flags) {
         handle = orig_dlopen(target, flags);
         if (!handle) errno = saved;
     }
+#if defined(__aarch64__)
+    // The system calls of its own that a library just loaded makes map paths too (bun_syscalls.c)
+    if (handle && !(flags & RTLD_NOLOAD)) cortex_raw_syscalls_after_dlopen();
+#endif
     return handle;
 }
 
@@ -1371,12 +1379,12 @@ DIR *opendir(const char *name) {
     return orig_opendir(target);
 }
 
-// Hook glob: musl's glob() calls opendir()/lstat() internally without going through PLT,
-// so LD_PRELOAD's opendir() is bypassed. Rewrite the pattern into the rootfs and strip
-// g_cortex_root from the returned matches in-place.
+// Hook glob: musl's glob() calls opendir()/lstat() internally without going through PLT, and its
+// glob_t has none of the hooks GLOB_ALTDIRFUNC takes (upstream's, hook/fileops.c): the pattern is
+// rewritten into the rootfs here and the rootfs's path is taken off the matches.
 int glob(const char *pattern, int flags, int (*errfunc)(const char *, int), glob_t *pglob) {
     static int (*orig_glob)(const char *, int, int (*)(const char *, int), glob_t *) = NULL;
-    if (!orig_glob) orig_glob = (int (*)(const char *, int, int (*)(const char *, int), glob_t *))dlsym(RTLD_NEXT, "glob");
+    if (!orig_glob) orig_glob = (int (*)(const char *, int, int (*)(const char *, int), glob_t *))cortex_next((void *)glob, "glob");
     if (!orig_glob) return GLOB_ABORTED;
     char buf[PATH_MAX];
     const char *target = rewrite_path(pattern, buf, sizeof(buf));

@@ -1158,6 +1158,19 @@ struct cortex_spawnp_ctx {
 static int spawnp_try(const char *candidate, void *opaque) {
     struct cortex_spawnp_ctx *ctx = (struct cortex_spawnp_ctx *)opaque;
     ctx->ret = posix_spawn(ctx->pid, candidate, ctx->file_actions, ctx->attrp, ctx->argv, ctx->envp);
+    if (ctx->ret == ENOEXEC) {
+        // a file the kernel cannot run (a script without "#!"): posix_spawnp() runs it with /bin/sh, as glibc does
+        int argc = 0;
+        while (ctx->argv && ctx->argv[argc]) argc++;
+        char **sh_argv = (char **)calloc((size_t)argc + 2, sizeof(char *));
+        if (sh_argv) {
+            sh_argv[0] = (char *)"/bin/sh";
+            sh_argv[1] = (char *)candidate;
+            for (int i = 1; i < argc; i++) sh_argv[i + 1] = ctx->argv[i];
+            ctx->ret = posix_spawn(ctx->pid, "/bin/sh", ctx->file_actions, ctx->attrp, sh_argv, ctx->envp);
+            free(sh_argv);
+        }
+    }
     if (ctx->ret == 0) return 1;
     errno = ctx->ret;
     return 0;
